@@ -4194,6 +4194,7 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
     session_file = _sessions_dir / f"{session_id}.json"
     if not session_file.is_file():
         return {"session_id": session_id, "assets": [], "endpoints": [],
+                "observers": [],
                 "attempts": [], "containment_approved": False,
                 "containment_actions": [],
                 "attack_chain": [], "hypotheses": [], "findings": [],
@@ -4218,6 +4219,8 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
         "assets": mission.get("assets") or [],
         # 端点层：资产之下的具体路径/方法/状态码——测绘视图与发现回连都靠它
         "endpoints": mission.get("endpoints") or [],
+        # 观测对象（攻击者基础设施）：只登记不出网，供处置引用与测绘视图展示
+        "observers": mission.get("observers") or [],
         # 行动时间线：每次专家派遣的起止时间与信息增益（AttemptRecord）
         "attempts": mission.get("attempts") or [],
         # 处置通道：操作员授权状态与已执行的处置动作（蓝队）

@@ -116,5 +116,72 @@ class EndpointPersistenceTest(unittest.TestCase):
             self.assertEqual(endpoint.title, "后台")
 
 
+class EndpointEventTest(unittest.TestCase):
+    """端点变更事件：测绘视图靠它替代 20s 轮询。"""
+
+    def setUp(self) -> None:
+        self.mission = MissionState(target="10.0.0.5", goal="测绘", authorized=True)
+
+    def test_callback_fires_on_add_and_meaningful_update_only(self) -> None:
+        seen: list[dict] = []
+        self.mission.bind_endpoint_callback(seen.append)
+
+        self.mission.add_endpoint("10.0.0.5", path="/a")
+        self.mission.add_endpoint("10.0.0.5", path="/a")  # 只刷新 last_seen
+        self.mission.add_endpoint("10.0.0.5", path="/a", status=500)
+
+        self.assertEqual(len(seen), 2, "纯重复观测不应触发刷新")
+        self.assertEqual(seen[0]["path"], "/a")
+        self.assertEqual(seen[1]["status"], 500)
+        self.assertEqual(seen[1]["endpoint_count"], 1)
+
+    def test_callback_failure_does_not_block_ledger(self) -> None:
+        def boom(payload):
+            raise RuntimeError("事件出口故障")
+
+        self.mission.bind_endpoint_callback(boom)
+        endpoint = self.mission.add_endpoint("10.0.0.5", path="/b")
+        self.assertEqual(len(self.mission.endpoints), 1)
+        self.assertEqual(endpoint.path, "/b")
+
+
+class ObserverLedgerTest(unittest.TestCase):
+    """观测对象：合并语义与持久化（重启后处置引用与 UI 都依赖它）。"""
+
+    def setUp(self) -> None:
+        self.mission = MissionState(target="evidence.E01", goal="应急研判", authorized=True)
+
+    def test_observer_merges_and_keeps_first_seen(self) -> None:
+        first = self.mission.add_observer(
+            "203.0.113.9", evidence="IOC 抽取 1", source="Attack",
+        )
+        first_seen = first.first_seen
+        second = self.mission.add_observer(
+            "203.0.113.9", evidence="IOC 抽取 2", source="Hunt",
+        )
+        self.assertIs(first, second)
+        self.assertEqual(len(self.mission.observers), 1)
+        self.assertEqual(second.first_seen, first_seen, "首末次时间必须分开")
+        self.assertEqual(second.evidence, "IOC 抽取 2")
+        self.assertEqual(second.source, "Hunt")
+
+    def test_observer_survives_save_and_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MissionStore(Path(tmp) / "mission.json")
+            mission = MissionState(target="evidence.E01", goal="应急研判", authorized=True)
+            mission.add_observer(
+                "203.0.113.9", evidence="外联 C2", source="Orchestrator",
+            )
+            store.save(mission)
+
+            restored = store.load()
+            self.assertIsNotNone(restored)
+            self.assertEqual(len(restored.observers), 1)
+            record = restored.observers[0]
+            self.assertEqual(record.ip, "203.0.113.9")
+            self.assertEqual(record.evidence, "外联 C2")
+            self.assertTrue(record.first_seen)
+
+
 if __name__ == "__main__":
     unittest.main()

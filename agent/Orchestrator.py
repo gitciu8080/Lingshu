@@ -961,6 +961,14 @@ def create_orchestrator_agent(
                         evidence=f"IR IOC 抽取: {ioc['value']}",
                         source=attack_agent.name,
                     )
+                    # 持久化元数据：registry 只活到进程结束，mission.observers
+                    # 才能让重启后的处置引用与 UI 看到角色/证据/首末次时间。
+                    mission.add_observer(
+                        ioc["value"],
+                        role="attacker-infra",
+                        evidence=f"IR IOC 抽取: {ioc['value']}",
+                        source=attack_agent.name,
+                    )
                     if note.startswith("[登记]"):
                         mission.record(
                             "Orchestrator", "attacker_infra_registered",

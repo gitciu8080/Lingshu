@@ -151,6 +151,33 @@ class ScopeRegistry:
         }
         return f"[登记] {normalized} 已登记为观测对象（{role}，不授予出网）"
 
+    def restore_observer(
+        self,
+        ip_str: str,
+        record: dict[str, Any] | None = None,
+    ) -> None:
+        """从持久化的 observers 记录恢复观测对象（保留首末次时间）。
+
+        与 ``register_observer`` 的区别：恢复不是新观测，不能把 first_seen
+        重置成现在——处置报告按首次发现时间排序。IP 非法时静默跳过，旧任务
+        的脏数据不应阻断恢复。
+        """
+        try:
+            normalized = str(ipaddress.ip_address(ip_str))
+        except ValueError:
+            return
+        if normalized in _ALWAYS_ALLOWED:
+            return
+        data = dict(record or {})
+        now = datetime.now().isoformat()
+        self._observers[normalized] = {
+            "role": str(data.get("role") or "attacker-infra")[:40],
+            "evidence": str(data.get("evidence") or "")[:300],
+            "source": str(data.get("source") or "")[:80],
+            "first_seen": str(data.get("first_seen") or now),
+            "last_seen": str(data.get("last_seen") or now),
+        }
+
     def is_observer(self, ip_str: str) -> bool:
         """该地址是否已登记为观测对象（仅供处置与被动分析使用）。"""
         try:

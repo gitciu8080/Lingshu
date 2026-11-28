@@ -1,8 +1,8 @@
 /* 灵枢情报视图：导航栏 / 仪表板 / 资产管理 / 威胁建模 / 资产测绘。
    数据源：/api/dashboard 与 /api/session/{id}/intel；图表全部内联 SVG。 */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, ChevronLeft, ChevronRight, Crosshair, Database, FileText, Gauge, LayoutDashboard, LogOut, Menu, Moon, Network, Radar, Search, Settings, ShieldAlert, Sparkles, Sun, Target, TrendingUp, UserCog, Wrench } from "lucide-react";
-import { api, auth, Session } from "./api";
+import { api, auth, Session, stream } from "./api";
 import lightLogo from "./logo2.png";
 import darkLogo from "./logored.png";
 
@@ -139,6 +139,8 @@ export type SessionIntel = {
   endpoints?: { id: string; host: string; port: number | null; scheme?: string;
     path: string; method: string; status?: number | null; title?: string;
     params?: string[]; source?: string; evidence_ids?: string[] }[];
+  observers?: { ip: string; role?: string; evidence?: string; source?: string;
+    first_seen?: string; last_seen?: string }[];
   attempts?: { id: string; action_type: string; agent: string; target: string;
     status: string; information_gain?: string; result_summary?: string;
     started_at?: string; completed_at?: string }[];
@@ -809,11 +811,47 @@ export function MappingView({ sessions, activeId, onSelect }: {
   const [hostFilter, setHostFilter] = useState("");
   const [query, setQuery] = useState("");
   const activeSession = sessions.find((item) => item.id === activeId);
-  // 端点是在专家报告落库时增量出现的：运行中每 20 秒重取，结束后不再轮询。
+  // 端点由专家报告增量登记：订阅会话 SSE，收到 endpoint_updated 就重取，
+  // 不再按固定 20 秒轮询。afterSeq 取最大安全整数——历史由初次拉取负责，
+  // 这里只要本轮新事件；断流/卸载由 AbortController 收尾。
+  const refreshTimer = useRef<number | null>(null);
+  const scheduleRefresh = () => {
+    // 一份侦察报告可能一次登记几十个端点；合并成一个 300ms 窗口内的重取。
+    if (refreshTimer.current !== null) return;
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = null;
+      setTick((value) => value + 1);
+    }, 300);
+  };
   useEffect(() => {
     if (!activeId || !activeSession?.is_live) return;
-    const timer = window.setInterval(() => setTick((value) => value + 1), 20000);
-    return () => window.clearInterval(timer);
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        for await (const event of stream(
+          activeId, controller.signal, Number.MAX_SAFE_INTEGER,
+        )) {
+          const kind = String(event.type || event.event_type || "");
+          if (kind === "endpoint_updated") {
+            scheduleRefresh();
+          }
+          if (kind === "mission_end" || kind === "mission_cancelled") {
+            // 收尾补一次，拿到最后一个事件对应的事务提交结果。
+            scheduleRefresh();
+            break;
+          }
+        }
+      } catch {
+        /* 视图卸载或连接中断：初次拉取已给出当前快照，下次进入会重新订阅 */
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (refreshTimer.current !== null) {
+        window.clearTimeout(refreshTimer.current);
+        refreshTimer.current = null;
+      }
+    };
   }, [activeId, activeSession?.is_live]);
   const graph = useMemo(() => {
     if (!intel || !intel.assets.length) return null;
@@ -868,6 +906,7 @@ export function MappingView({ sessions, activeId, onSelect }: {
 
   // intel 可能为 null（未选会话/加载失败）；端点表直接消费这一份快照。
   const endpoints = intel?.endpoints ?? [];
+  const observers = intel?.observers ?? [];
   const hostOptions = useMemo(() => {
     const counts = new Map<string, number>();
     for (const endpoint of intel?.endpoints ?? []) {
@@ -894,7 +933,7 @@ export function MappingView({ sessions, activeId, onSelect }: {
       <div className="intel-content">
             {!activeId ? <EmptyHint text="选择一个任务查看资产拓扑" /> : loading ? (
         <EmptyHint text="加载中…" />
-      ) : !graph && !endpoints.length ? (
+      ) : !graph && !endpoints.length && !observers.length ? (
         <EmptyHint text="暂无测绘资产（先在控制台执行测绘/侦察，或接入外部测绘引擎）" />
       ) : (
         <>
@@ -945,7 +984,7 @@ export function MappingView({ sessions, activeId, onSelect }: {
                   onClick={() => setTick((value) => value + 1)}>
                   刷新
                 </button>
-                {activeSession?.is_live ? <span className="chip">运行中 · 每 20s 刷新</span> : null}
+                {activeSession?.is_live ? <span className="chip">运行中 · 实时更新</span> : null}
               </div>
               <div className="map-toolbar">
                 <button type="button" className="chip"
@@ -983,6 +1022,34 @@ export function MappingView({ sessions, activeId, onSelect }: {
               {!visibleEndpoints.length && (
                 <p className="empty-note">没有匹配的端点；清空搜索或切换主机筛选。</p>
               )}
+            </section>
+          ) : null}
+          {observers.length ? (
+            <section className="dash-card dash-wide">
+              <header>观测对象（攻击者基础设施）（{observers.length}）</header>
+              <p className="mini muted">
+                只登记、不出网：这些地址来自应急响应的 IOC 抽取，可用于封禁处置与
+                被动分析；主动扫描仍会被授权校验拦截。
+              </p>
+              <div className="superadmin-table-wrap">
+                <table className="superadmin-table">
+                  <thead>
+                    <tr><th>IP</th><th>角色</th><th>来源</th><th>首次观测</th><th>最近观测</th><th>证据</th></tr>
+                  </thead>
+                  <tbody>
+                    {observers.map((item) => (
+                      <tr key={item.ip}>
+                        <td><code>{item.ip}</code></td>
+                        <td>{item.role || "attacker-infra"}</td>
+                        <td>{item.source || "—"}</td>
+                        <td className="mini">{item.first_seen ? item.first_seen.slice(0, 19).replace("T", " ") : "—"}</td>
+                        <td className="mini">{item.last_seen ? item.last_seen.slice(0, 19).replace("T", " ") : "—"}</td>
+                        <td className="ellip" title={item.evidence || ""}>{item.evidence || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </section>
           ) : null}
         </>

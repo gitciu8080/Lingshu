@@ -103,6 +103,29 @@ class ObserverScopeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ScopeRegistry().register_observer("not-an-ip")
 
+    def test_restore_observer_preserves_first_seen_and_does_not_grant_egress(self) -> None:
+        registry = ScopeRegistry()
+        registry.restore_observer("45.33.32.156", {
+            "role": "attacker-infra",
+            "evidence": "IR IOC",
+            "source": "Orchestrator",
+            "first_seen": "2026-01-01T00:00:00",
+            "last_seen": "2026-01-02T00:00:00",
+        })
+        self.assertTrue(registry.is_observer("45.33.32.156"))
+        self.assertFalse(
+            registry.is_target_allowed("45.33.32.156"),
+            "恢复观测对象不能顺带授予出网",
+        )
+        record = registry.observers()["45.33.32.156"]
+        self.assertEqual(record["first_seen"], "2026-01-01T00:00:00")
+        self.assertEqual(record["evidence"], "IR IOC")
+
+    def test_restore_observer_ignores_invalid_ip(self) -> None:
+        registry = ScopeRegistry()
+        registry.restore_observer("not-an-ip", {"role": "x"})
+        self.assertEqual(registry.observers(), {})
+
 
 if __name__ == "__main__":
     unittest.main()

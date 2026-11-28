@@ -1785,6 +1785,24 @@ def _bind_phase_events(
     )
 
 
+def _bind_endpoint_events(
+    mission: MissionState,
+    event_callback: Callable[[str, dict[str, Any]], None] | None,
+) -> None:
+    """把端点登记事件绑到当前事件出口（运行期绑定，不落盘）。
+
+    端点由专家报告确定性抽取；事件只携带新增/变更的那一条，测绘视图收到后
+    重取 `/intel`，替代运行中的 20 秒轮询。
+    """
+    if event_callback is None:
+        return
+    mission.bind_endpoint_callback(
+        lambda payload: event_callback(
+            "endpoint_updated", agent="system", **payload,
+        ),
+    )
+
+
 async def run_mission(
     target: str,
     goal: str,
@@ -1991,6 +2009,7 @@ async def run_mission(
         # 事件绑定不落盘：resume（磁盘加载）与常驻复用（内存实例）都要重绑到
         # 本回合的订阅；复用时 mission 上还留着上一回合的旧闭包。
         _bind_phase_events(mission, event_callback)
+        _bind_endpoint_events(mission, event_callback)
         if not mission.mission_mode:
             mission.mission_mode = _mission_mode(target_spec, goal_text, taskbook_text)
         if not mission.declared_scope:
@@ -2082,6 +2101,7 @@ async def run_mission(
             available_commands=available_commands,
         )
         _bind_phase_events(mission, event_callback)
+        _bind_endpoint_events(mission, event_callback)
         store.save(mission)
 
     # ── 任务复杂度（仅用于角色 ReAct 迭代配置，不限制行动或工具次数）──
@@ -2103,6 +2123,17 @@ async def run_mission(
         # 从持久化恢复（崩溃恢复场景）
         if mission.authorized_scope:
             scope_registry.restore(mission.authorized_scope)
+    # 观测对象（攻击者基础设施）从 mission.observers 恢复元数据：
+    # authorized_scope 快照里只有 IP 字符串，重启后处置引用与 UI 需要完整记录。
+    # restore 幂等且保留 first_seen——处置报告按首次发现时间排序。
+    for observer in mission.observers:
+        scope_registry.restore_observer(observer.ip, {
+            "role": observer.role,
+            "evidence": observer.evidence,
+            "source": observer.source,
+            "first_seen": observer.first_seen,
+            "last_seen": observer.last_seen,
+        })
     # 无论新建还是恢复，都必须重新确认原始目标在注册表中。
     # 旧会话可能没有 authorized_scope 快照，或者快照来自范围审批前；
     # 原始 target_spec.host 是本次任务的既有授权输入，不属于范围扩展。

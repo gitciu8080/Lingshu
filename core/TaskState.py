@@ -263,6 +263,23 @@ class EndpointRecord:
 
 
 @dataclass
+class ObserverRecord:
+    """攻击者基础设施观测对象（只登记、不授予出网）。
+
+    与 ScopeRegistry 的分工：registry 负责运行时判定（is_observer），本记录
+    负责持久化与展示——角色、证据、来源、首末次观测时间。授权范围快照里的
+    observers 只有 IP 字符串，丢了元数据，重启后处置引用和 UI 都读不到。
+    """
+
+    ip: str
+    role: str = "attacker-infra"
+    evidence: str = ""
+    source: str = ""
+    first_seen: str = field(default_factory=_now)
+    last_seen: str = field(default_factory=_now)
+
+
+@dataclass
 class AttemptRecord:
     """一次高层行动（Recon/Attack/Reverse）的结构化执行记录。"""
 
@@ -452,6 +469,8 @@ class MissionState:
     failed_paths: list[FailedPathRecord] = field(default_factory=list)
     assets: list[AssetRecord] = field(default_factory=list)
     endpoints: list[EndpointRecord] = field(default_factory=list)
+    # 观测对象（攻击者基础设施）：供处置引用与 UI 展示，永不进入授权出网集合。
+    observers: list[ObserverRecord] = field(default_factory=list)
     # T3 冷事实摘要（20261116，移植自 ARTEX 冷图压缩）：叠加投影——facts
     # 列表永不删改，digest 覆盖水位单调推进；热层只展示未被 digest 覆盖的
     # 近期事实，旧事实的要点进入 historical_context.facts_digest。
@@ -511,6 +530,33 @@ class MissionState:
     def bind_phase_callback(self, callback) -> None:
         """Bind a runtime-only callback invoked after every legal transition."""
         self._phase_callback = callback
+
+    def bind_endpoint_callback(self, callback) -> None:
+        """运行期端点登记回调（不落盘）。
+
+        端点由专家报告确定性抽取，散落在 evidence/orchestrator 两条路径里；
+        统一在这里把"新增/有实质变化"的通知送给 SSE，前端测绘视图据此刷新，
+        不再靠定时轮询。回调异常不得影响状态登记本身。
+        """
+        self._endpoint_callback = callback
+
+    def _notify_endpoint(self, endpoint: EndpointRecord) -> None:
+        callback = getattr(self, "_endpoint_callback", None)
+        if callback is None:
+            return
+        try:
+            callback({
+                "endpoint_id": endpoint.id,
+                "host": endpoint.host,
+                "port": endpoint.port,
+                "method": endpoint.method,
+                "path": endpoint.path,
+                "status": endpoint.status,
+                "title": endpoint.title,
+                "endpoint_count": len(self.endpoints),
+            })
+        except Exception:  # noqa: BLE001 - 事件出口故障不得污染状态
+            pass
 
     def finalize_as_failed(self, reason: str) -> None:
         """确定性失败收敛：未竟计划项置终态、任务标记失败并迁移到 FAILED。
@@ -893,6 +939,7 @@ class MissionState:
                     endpoint_id=existing.id, host=existing.host,
                     path=existing.path, method=existing.method,
                 )
+                self._notify_endpoint(existing)
             return existing
 
         endpoint = EndpointRecord(
@@ -914,7 +961,58 @@ class MissionState:
             endpoint_id=endpoint.id, host=endpoint.host, port=endpoint.port,
             method=endpoint.method, path=endpoint.path, source=endpoint.source,
         )
+        self._notify_endpoint(endpoint)
         return endpoint
+
+    def add_observer(
+        self,
+        ip: str,
+        *,
+        role: str = "attacker-infra",
+        evidence: str = "",
+        source: str = "",
+    ) -> ObserverRecord:
+        """登记/更新一个攻击者基础设施观测对象（永不授予出网）。
+
+        按 IP 合并：重复观测刷新 last_seen 并补齐元数据；首末次时间分开记录，
+        处置报告与 UI 需要区分"第一次看到"与"最近一次活动"。
+        """
+        normalized = str(ip or "").strip()
+        if not normalized:
+            raise ValueError("Observer ip 不能为空")
+        existing = next(
+            (item for item in self.observers if item.ip == normalized), None,
+        )
+        if existing is not None:
+            existing.last_seen = _now()
+            changed = False
+            if evidence and evidence != existing.evidence:
+                existing.evidence = str(evidence)[:300]
+                changed = True
+            if source and source != existing.source:
+                existing.source = str(source)[:80]
+                changed = True
+            if role and role != existing.role:
+                existing.role = str(role)[:40]
+                changed = True
+            if changed:
+                self.record(
+                    "Orchestrator", "observer_updated",
+                    ip=existing.ip, role=existing.role,
+                )
+            return existing
+        record = ObserverRecord(
+            ip=normalized,
+            role=str(role or "attacker-infra")[:40],
+            evidence=str(evidence or "")[:300],
+            source=str(source or "")[:80],
+        )
+        self.observers.append(record)
+        self.record(
+            "Orchestrator", "observer_added",
+            ip=record.ip, role=record.role,
+        )
+        return record
 
     def add_hypothesis(
         self,
@@ -1329,6 +1427,10 @@ class MissionStore:
         merged["endpoints"] = [
             item if isinstance(item, EndpointRecord) else EndpointRecord(**item)
             for item in merged.get("endpoints") or []
+        ]
+        merged["observers"] = [
+            item if isinstance(item, ObserverRecord) else ObserverRecord(**item)
+            for item in merged.get("observers") or []
         ]
         merged["evidence_records"] = [
             item if isinstance(item, EvidenceRecord) else EvidenceRecord(**item)
