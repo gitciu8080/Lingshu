@@ -47,7 +47,49 @@ def create_hunt_agent(
         scope_registry: 传给只读 shell 做范围校验；只读白名单本身不含出网工具。
         workspace_root: 非空时挂载 workspace_read/glob/grep（按相对路径读回全文）。
     """
+    from pathlib import Path as _Path
+
+    root = _Path(workspace_root or workdir)
+
+    async def build_timeline(
+        paths: str = "", pattern: str = "", since: str = "", until: str = "",
+    ) -> str:
+        """把多份日志/证据归一成按时间排序的事件流（跨文件可靠排序）。
+
+        Args:
+            paths: 逗号分隔的相对路径（文件或目录，相对工作区）
+            pattern: 只保留包含该子串的行（不区分大小写）
+            since: 起始时间（ISO，如 2026-11-28 10:00:00）
+            until: 结束时间（ISO）
+        """
+        from Tools.LogTimeline import TimelineError, build_timeline as _build
+
+        items = [part.strip() for part in str(paths or "").split(",") if part.strip()]
+        try:
+            result = _build(
+                items, root=root, pattern=pattern, since=since, until=until,
+            )
+        except TimelineError as exc:
+            return f"[时间线构建失败] {exc}"
+        if not result["events"]:
+            return (
+                f"无带时间戳的行（扫描 {len(result['files'])} 个文件）。"
+                "确认日志里有 ISO/syslog/auditd 形态的时间戳，或放宽 pattern。"
+            )
+        lines = [
+            f"[时间线] 返回 {result['returned']}/{result['total']} 条，"
+            f"来源 {len(result['files'])} 个文件",
+        ]
+        for event in result["events"][:200]:
+            lines.append(
+                f"{event['time']}  [{event['source']}:{event['line']}]  {event['text'][:200]}"
+            )
+        if result["truncated"]:
+            lines.append("…（已截断：收窄 since/until 或加 pattern）")
+        return "\n".join(lines)
+
     tools: list[AllowedFunctionTool] = [
+        AllowedFunctionTool(build_timeline, is_read_only=True),
         create_scoped_shell_tool(
             workdir,
             workdir,
