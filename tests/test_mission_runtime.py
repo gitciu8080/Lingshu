@@ -65,6 +65,28 @@ class MissionRuntimeTest(unittest.TestCase):
         self.assertNotIn("object at 0x", str(summary))
 
 
+class EmitProxyTest(unittest.TestCase):
+    """emit 是常驻对象与"当前订阅"之间唯一的间接层。"""
+
+    def setUp(self) -> None:
+        self.runtime = MissionRuntime(mission=_Mission(), store=object())
+
+    def test_emit_without_callback_is_noop(self) -> None:
+        self.runtime.emit("phase_change", phase="analysis")  # 不抛即可
+
+    def test_emit_forwards_and_follows_rebinding(self) -> None:
+        seen: list[tuple[str, dict]] = []
+        self.runtime.event_callback = lambda event, **fields: seen.append((event, fields))
+        self.runtime.emit("first", a=1)
+        # 换回合重绑后，同一个 emit 代理（常驻对象持有的引用）必须落到新出口。
+        self.runtime.event_callback = lambda event, **fields: seen.append((f"new:{event}", fields))
+        self.runtime.emit("second", b=2)
+        self.assertEqual(
+            seen,
+            [("first", {"a": 1}), ("new:second", {"b": 2})],
+        )
+
+
 class VerifyBindingsTest(unittest.TestCase):
     """迁移护栏：runtime 字段必须与局部变量指向同一对象。"""
 

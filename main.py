@@ -3504,7 +3504,7 @@ async def run_mission(
                 # 新知识缺口由 Orchestrator 调度前的 provider 按状态指纹刷新。
                 rag_middleware=None,
                 expert_context=mission_runtime.mission.plan[:_win_chars("attack", 2000)],
-                event_callback=event_callback,
+                event_callback=mission_runtime.emit,
                 offloader=mission_runtime.workspace,
                 context_config=_role_context("attack"),
                 state=(
@@ -3597,7 +3597,7 @@ async def run_mission(
                     target_spec.kind, "reserve", complexity, len(mission_runtime.mission.plan_items),
                     thinking=model_ver,
                 ),
-                event_callback=event_callback,
+                event_callback=mission_runtime.emit,
                 offloader=mission_runtime.workspace,
                 context_config=_role_context("reserve"),
                 state=(
@@ -3701,7 +3701,7 @@ async def run_mission(
                 },
                 mission=mission_runtime.mission,
                 store=mission_runtime.store,
-                event_callback=event_callback,
+                event_callback=mission_runtime.emit,
                 target=execution_target,
                 workdir=str(command_workdir),
                 timeout=runtime.command_timeout,
@@ -3734,7 +3734,7 @@ async def run_mission(
                 reserve_agent=reserve,
                 mission=mission_runtime.mission,
                 store=mission_runtime.store,
-                event_callback=event_callback,
+                event_callback=mission_runtime.emit,
                 approval_callback=approval_broker.request,
                 scope_registry=scope_registry,
                 scope_auditor=scope_auditor,

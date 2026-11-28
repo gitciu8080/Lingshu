@@ -99,6 +99,19 @@ class MissionRuntime:
             ),
         }
 
+    # ── 事件出口 ──────────────────────────────
+
+    def emit(self, event_type: str, **fields: Any) -> None:
+        """事件出口代理：永远转发给**当前**绑定的 event_callback。
+
+        跨回合复用的对象（专家 LazyAgent、常驻工具）应持有这个代理，而不是
+        某一回合构造的闭包；新一轮把 ``event_callback`` 重绑到当前 SSE 订阅
+        后，它们的输出自动落到新订阅上，不会写进已断开的旧队列。
+        """
+        callback = self.event_callback
+        if callback is not None:
+            callback(event_type, **fields)
+
 
 # ── 会话回合状态机 ──────────────────────────────
 #
@@ -238,6 +251,15 @@ class SessionRunner:
 #    run_mission(restored_agent_state=...)）。idle 是新增 DB 状态值，接线时
 #    必须同步 core/retention.py 与 reconcile：idle 不是终态，工作区不得清理。
 # 4. 回收只依赖单调时钟；`should_recycle` 是唯一判据，不要在别处另算。
+# 5. 回合销毁：run_mission 的 finally 目前无条件 close agents/workspace。接入常驻
+#    时把"每回合必做"（取消 task、终止进程组）与"释放 runtime 才做"
+#    （close_attack/reverse、unpin/close workspace）分开，后者跟随 recycle。
+# 6. 复用：resume/continuation 传入既有 runtime 时，mission 以 runtime 实例为
+#    准；若磁盘状态被外部进程改写，则以磁盘为权威重建（不能用旧实例静默覆盖）。
+#    models/experts 已挂载且模型键未变时不重建——这是省掉冷启动的关键一步。
+# 7. api：_active_sessions 挂 SessionRunner；任务终态后不立即释放 runtime，
+#    TTL 巡检命中 should_recycle 再快照 + recycle；idle 期间的投影与保留策略
+#    按第 3 条处理。
 
 
 def verify_bindings(runtime: MissionRuntime, **expected: Any) -> dict[str, bool]:
