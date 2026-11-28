@@ -2350,7 +2350,8 @@ async def run_mission(
     action_lifecycle_token = None
     attack = None
     reserve = None
-    workspace = None  # 异常路径兜底 summary 需要；try 内正常赋值
+    # 工作区句柄只存 mission_runtime.workspace（默认 None，异常路径 summary
+    # 读到的就是它）；try 内正常赋值，不再有同名局部变量。
     try:
         def _record_tool_json_failure(evidence: dict[str, Any]) -> None:
             mission.record("system", "tool_json_validation_failed", **evidence)
@@ -2635,13 +2636,13 @@ async def run_mission(
         # legacy 模式（LINGSHU_WORKSPACE_MODE=legacy）跳过：旧行为使用
         # 全局 WorkDir，仅用于打开旧会话。
         if use_v2_workspace:
-            workspace = await ws_service.get(user_id, mission_id)
             # 常驻容器挂载点 3/4：工作区句柄跨回合复用，不随回合重建。
-            mission_runtime.workspace = workspace
+            # 已删除局部变量——读取方一律走 mission_runtime.workspace。
+            mission_runtime.workspace = await ws_service.get(user_id, mission_id)
             await ws_service.pin(user_id, mission_id)
             ws_root = ws_service.workspace_dir(user_id, mission_id)
         else:
-            workspace = None
+            mission_runtime.workspace = None
             ws_root = None
 
         # 所有 Shell/MCP 的相对路径均绑定在 WorkDir：v2 为会话隔离目录，
@@ -2944,7 +2945,7 @@ async def run_mission(
                 # agentic middleware 是否被模型调用不可观测及 Brain/Attack 重复检索。
                 rag_middleware=None,
                 plan_tool_mode="item" if qwen_flat_plan_tools else "batch",
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("brain"),
                 state=build_role_agent_state(mission_id, "brain") if use_v2_workspace else None,
             )
@@ -2957,7 +2958,7 @@ async def run_mission(
             ANALYSIS_EXPERT,
             lambda: create_analysis_agent(
                 _role_model("analysis"),
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("analysis"),
                 state=(
                     build_role_agent_state(mission_id, "analysis")
@@ -2978,7 +2979,7 @@ async def run_mission(
                 _role_model("recon"), execution_target, command_workdir, runtime.command_timeout,
                 scope_registry=scope_registry,
                 max_iters=_max_react_iters("network", "recon", complexity, thinking=model_ver),
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("recon"),
                 state=build_role_agent_state(mission_id, "recon") if use_v2_workspace else None,
                 artifact_root=ws_root,
@@ -3001,7 +3002,7 @@ async def run_mission(
             artifact_recon = create_artifact_triage_agent(
                 _role_model("triage"), workdir, project_dir, runtime.command_timeout,
                 max_iters=_max_react_iters(target_spec.kind, "recon", complexity, thinking=model_ver),
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("recon"),
                 state=build_role_agent_state(mission_id, "recon") if use_v2_workspace else None,
                 artifact_root=ws_root,
@@ -3019,7 +3020,7 @@ async def run_mission(
                 _role_model("recon"), execution_target, command_workdir, runtime.command_timeout,
                     scope_registry=scope_registry,
                     max_iters=_max_react_iters("network", "recon", complexity, thinking=model_ver),
-                    offloader=workspace,
+                    offloader=mission_runtime.workspace,
                     context_config=_role_context("recon"),
                     state=build_role_agent_state(mission_id, "recon-network") if use_v2_workspace else None,
                     artifact_root=ws_root,
@@ -3257,7 +3258,7 @@ async def run_mission(
                             _role_model("recon"), execution_target, command_workdir, runtime.command_timeout,
                             scope_registry=scope_registry,
                             max_iters=_max_react_iters("network", "recon", complexity, thinking=model_ver),
-                            offloader=workspace,
+                            offloader=mission_runtime.workspace,
                             context_config=_role_context("recon"),
                             state=build_role_agent_state(mission_id, "recon-network") if use_v2_workspace else None,
                             artifact_root=ws_root,
@@ -3493,7 +3494,7 @@ async def run_mission(
                 rag_middleware=None,
                 expert_context=mission.plan[:_win_chars("attack", 2000)],
                 event_callback=event_callback,
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("attack"),
                 state=(
                     build_role_agent_state(mission_id, "attack")
@@ -3586,7 +3587,7 @@ async def run_mission(
                     thinking=model_ver,
                 ),
                 event_callback=event_callback,
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("reserve"),
                 state=(
                     build_role_agent_state(mission_id, "reserve")
@@ -3618,7 +3619,7 @@ async def run_mission(
                 timeout=runtime.command_timeout,
                 scope_registry=scope_registry,
                 artifact_root=ws_root,
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("recon"),
                 state=(
                     build_role_agent_state(mission_id, "hunt")
@@ -3635,7 +3636,7 @@ async def run_mission(
                 timeout=runtime.command_timeout,
                 scope_registry=scope_registry,
                 artifact_root=ws_root,
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("recon"),
                 state=(
                     build_role_agent_state(mission_id, "detect")
@@ -3697,7 +3698,7 @@ async def run_mission(
                 nss_context=nss_context,
                 slab_context=slab_context,
                 max_iters=15,
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("orchestrator"),
                 state=(
                     restored_agent_state
@@ -3732,7 +3733,7 @@ async def run_mission(
                 knowledge_context_provider=_ensure_knowledge_context,
                 ensure_scope_approved=ensure_scope_approved,
                 max_iters=20 if complexity == "simple" else 30,
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 context_config=_role_context("orchestrator"),
                 state=(
                     restored_agent_state
@@ -3839,7 +3840,8 @@ async def run_mission(
             )
         # 迁移护栏：prepare 结束时校验 runtime 与局部变量是否仍指向同一批对象。
         # 分叉说明某处赋了新对象，后续读写会落在不同实例上——记审计而非抛错，
-        # 让问题可见但不制造新的故障点。
+        # 让问题可见但不制造新的故障点。workspace 已全量改读 runtime，无局部
+        # 变量可对（对 runtime 自比是同义反复），故只校验尚未迁移的字段。
         from core.session_runner import verify_bindings as _verify_bindings
 
         _drift = _verify_bindings(
@@ -3847,7 +3849,6 @@ async def run_mission(
             mission=mission,
             store=store,
             scope_registry=scope_registry,
-            workspace=workspace,
         )
         if not all(_drift.values()):
             mission.record(
@@ -4373,7 +4374,7 @@ async def run_mission(
             event_callback=event_callback,
             reports_dir=_SUMMARY_REPORTS_DIR,
             report_key=mission.session_id or mission_id,
-            offloader=workspace,
+            offloader=mission_runtime.workspace,
             agent_tasks=active_agent_tasks,
             store=store,
             user_id=user_id,
@@ -4410,7 +4411,7 @@ async def run_mission(
             event_callback=event_callback,
             reports_dir=_SUMMARY_REPORTS_DIR,
             report_key=mission.session_id or mission_id,
-            offloader=workspace,
+            offloader=mission_runtime.workspace,
             agent_tasks=active_agent_tasks,
             store=store,
             user_id=user_id,
@@ -4434,7 +4435,7 @@ async def run_mission(
                 event_callback=event_callback,
                 reports_dir=_SUMMARY_REPORTS_DIR,
                 report_key=mission.session_id or mission_id,
-                offloader=workspace,
+                offloader=mission_runtime.workspace,
                 agent_tasks=active_agent_tasks,
                 store=store,
                 user_id=user_id,
