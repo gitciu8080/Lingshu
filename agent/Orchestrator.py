@@ -2270,6 +2270,104 @@ def create_orchestrator_agent(
     )
     if mode in {"authorized_pentest", "hybrid_taskbook"}:
         tools.append(AllowedFunctionTool(request_scope_expansion, is_concurrency_safe=False))
+
+    if mode == "incident_response":
+        from Tools import Containment as _containment
+
+        async def contain_preview(kind: str, target: str) -> str:
+            """预览一个处置动作：返回将执行的命令、回滚命令与可逆性（不执行）。
+
+            Args:
+                kind: block_ip / unblock_ip / quarantine_file / restore_file / kill_process
+                target: IP 地址、绝对文件路径或 PID
+            """
+            try:
+                plan = _containment.preview(kind, target)
+            except _containment.ContainmentError as exc:
+                return f"[处置预览失败] {exc}"
+            lines = [
+                f"[处置预览] {plan['summary']}",
+                f"- 目标：{plan['target']}",
+                f"- 将执行：{plan['command']}",
+                f"- 回滚命令：{plan['rollback'] or '（无，不可逆）'}",
+                f"- 可逆：{'是' if plan['reversible'] else '否'}",
+            ]
+            if plan.get("note"):
+                lines.append(f"- 说明：{plan['note']}")
+            lines.append(
+                "执行需要操作员在控制台授权处置（Agent 无法自行授权）；"
+                "未授权时 contain_apply 会被拒绝。"
+            )
+            return "\n".join(lines)
+
+        async def contain_apply(kind: str, target: str) -> str:
+            """执行一个已预览的处置动作；需要操作员先授权处置。
+
+            Args:
+                kind: 与 contain_preview 相同
+                target: 与 contain_preview 相同
+            """
+            try:
+                plan = _containment.build_plan(kind, target)
+                result = await _containment.execute_plan(
+                    plan,
+                    approved=(
+                        bool(mission.containment_approved)
+                        or _containment.has_consent(mission.session_id)
+                    ),
+                )
+            except _containment.ContainmentError as exc:
+                return f"[处置被拒] {exc}"
+            record = {
+                "kind": plan.kind,
+                "target": plan.target,
+                "command": plan.command,
+                "rollback": plan.rollback,
+                "reversible": plan.reversible,
+                "result": result,
+            }
+            mission.containment_actions.append(record)
+            mission.record(
+                "Orchestrator", "containment_applied",
+                kind=plan.kind, target=plan.target,
+                returncode=result.get("returncode"),
+            )
+            store.checkpoint(mission, "containment_applied")
+            return (
+                f"[处置已执行] {plan.kind} → {plan.target}\n"
+                f"命令：{plan.command}\n"
+                f"返回码：{result.get('returncode')}"
+                + (f"\n回滚：contain_revert（或 {plan.rollback}）" if plan.rollback else "")
+            )
+
+        async def contain_revert(kind: str, target: str) -> str:
+            """回滚最近一次同类处置动作（按记录顺序倒序查找）。
+
+            Args:
+                kind: 与 contain_preview 相同
+                target: 与 contain_preview 相同
+            """
+            for record in reversed(mission.containment_actions):
+                if record.get("kind") != kind or record.get("target") != target:
+                    continue
+                rollback = str(record.get("rollback") or "")
+                if not rollback:
+                    return "[处置回滚失败] 该动作没有回滚命令（不可逆）。"
+                result = await _containment.run_command(rollback)
+                mission.record(
+                    "Orchestrator", "containment_reverted",
+                    kind=kind, target=target,
+                    returncode=result.get("returncode"),
+                )
+                store.checkpoint(mission, "containment_reverted")
+                return (
+                    f"[处置已回滚] {kind} → {target}\n"
+                    f"命令：{rollback}\n返回码：{result.get('returncode')}"
+                )
+            return "[处置回滚失败] 没有找到匹配的处置记录。"
+
+        for _tool in (contain_preview, contain_apply, contain_revert):
+            tools.append(AllowedFunctionTool(_tool, is_concurrency_safe=False))
     if nss_context:
         tools.append(AllowedFunctionTool(submit_nss_flag, is_concurrency_safe=False))
     if slab_context:

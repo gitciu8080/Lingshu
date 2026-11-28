@@ -378,6 +378,11 @@ class MissionState:
     # 持久化后即使崩溃恢复也不会重复询问
     exploitation_approved: bool = False
 
+    # 处置同意（蓝队）：只能由操作员经 API 置位，Agent 没有任何工具能写。
+    # 处置动作（封禁/隔离）会改本机状态，因此必须比利用审批更严。
+    containment_approved: bool = False
+    containment_actions: list[dict[str, Any]] = field(default_factory=list)
+
     # 审批展示与恢复不能只依赖布尔值：false 可能表示从未申请、等待中、
     # 已拒绝或要求补侦。显式状态作为权威运行态随 Mission JSON 持久化。
     exploitation_approval_status: str = "not_requested"

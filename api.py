@@ -3930,6 +3930,48 @@ async def resume_session(
     return {"session_id": session_id, "status": "resumed"}
 
 
+@app.post("/api/session/{session_id}/containment-consent")
+async def grant_containment_consent(
+    session_id: str,
+    grant: bool = True,
+    current_user: dict = Depends(get_current_user),
+):
+    """操作员授权/撤销处置（蓝队）。
+
+    处置会改本机状态（防火墙、隔离目录），所以同意权只在这里：Agent 没有任何
+    工具能写 `containment_approved`，模型最多只能 contain_preview 看命令。
+    同时在进程内登记，运行中的任务立刻生效；并写回权威 Mission JSON，重启后仍有效。
+    """
+    from Tools import Containment as containment
+
+    await _verify_session_owner(session_id, current_user["id"])
+    session_file = _sessions_dir / f"{session_id}.json"
+    if not session_file.is_file():
+        raise HTTPException(status_code=404, detail="任务状态文件不存在")
+
+    def _apply() -> bool:
+        store = MissionStore(session_file)
+        mission = store.load()
+        if mission is None:
+            return False
+        mission.containment_approved = bool(grant)
+        mission.record(
+            "operator",
+            "containment_consent_granted" if grant else "containment_consent_revoked",
+            approved_by=int(current_user["id"]),
+        )
+        store.save(mission)
+        return True
+
+    if not await asyncio.to_thread(_apply):
+        raise HTTPException(status_code=404, detail="任务状态不可读")
+    if grant:
+        containment.grant_consent(session_id)
+    else:
+        containment.revoke_consent(session_id)
+    return {"session_id": session_id, "containment_approved": bool(grant)}
+
+
 @app.get("/api/session/{session_id}/intel")
 async def get_session_intel(session_id: str, current_user: dict = Depends(get_current_user)):
     """会话情报视图数据：资产台账 / 攻击链 / 假设 / 发现 / IOC / 等保判定。"""
