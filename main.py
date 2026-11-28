@@ -1502,7 +1502,15 @@ def _read_taskbook_text(path: Path | str) -> str:
 # 文本化工具调用检测（498e11b4 复盘）：模型把 <tool_call>/<function=…> 写进
 # 正文文本时不会被框架执行——含嵌在叙述中的完整形态（如 <function=Read>
 # 指向 offload 的 tool_result 文件）。命中后由主循环注入纠错提示重开一轮。
-_TEXTUAL_TOOL_CALL_RE = re.compile(r"<tool_call>|<function=|</function>")
+#
+# DSML 变体（2026-11-28 追加）：DeepSeek 系列的原生工具标记是
+# `<||DSML|| calls>`／`<｜｜DSML｜｜ invoke …>`（ASCII 双竖线与全角双竖线都会
+# 出现）。provider 端解析失败时这段标记会原样落进正文，此前正则只认
+# <tool_call>，于是伪调用文本留在上下文里跨轮污染。
+_TEXTUAL_TOOL_CALL_RE = re.compile(
+    r"<tool_call>|<function=|</function>|<[|｜]{2}\s*DSML",
+    re.IGNORECASE,
+)
 
 # 陈旧 running attempt 时效：一次专家派遣最长几十秒~几分钟，超过 30 分钟仍
 # running 的记录视为历史异常逃逸残留（498e11b4 复盘）。
