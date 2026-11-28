@@ -1731,6 +1731,23 @@ def _steering_interrupt_kind(steering_state: dict[str, Any] | None) -> str:
     return "unknown"
 
 
+def _record_operator_intel(mission: MissionState, text: str) -> str:
+    """登记操作员情报：先落 Evidence，再落 Fact。
+
+    Fact 的硬约束是「必须至少引用一条有效 Evidence」。操作员情报是本系统里
+    唯一由人直接提供的输入，没有工具产物可引——此前这里传空列表，add_fact
+    直接抛 ValueError，把「降级继续」变成了「整单失败」（e9e3310f 复盘）。
+    给它建一条 kind=operator_intel 的证据：证据不变量不失守，人类输入也进入
+    证据面板与审计链。
+    """
+    summary = f"操作员补充情报：{text}"
+    evidence = mission.add_evidence(
+        "operator", "operator_intel", summary, confidence=0.9,
+    )
+    mission.add_fact(summary, "operator", [evidence.id], confidence=0.9)
+    return evidence.id
+
+
 async def run_mission(
     target: str,
     goal: str,
@@ -3078,9 +3095,7 @@ async def run_mission(
                         or steering.get("pending")
                         or ""
                     )
-                    mission.add_fact(
-                        f"操作员补充情报：{new_intel}", "operator", [], confidence=0.9,
-                    )
+                    _record_operator_intel(mission, new_intel)
                     bootstrap_report = (
                         "[Recon] 首轮侦察被操作员新情报中断。\n"
                         "本轮已完成的工具产物与证据保留；操作员情报已登记为任务事实，"
