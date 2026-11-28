@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import unittest
 
-from core.session_runner import DEFAULT_IDLE_TTL_SECONDS, MissionRuntime
+from core.session_runner import (
+    DEFAULT_IDLE_TTL_SECONDS,
+    MissionRuntime,
+    verify_bindings,
+)
 
 
 class _Mission:
@@ -59,6 +63,35 @@ class MissionRuntimeTest(unittest.TestCase):
         self.assertFalse(summary["approval_pending"])
         # 摘要里只出现名字，不出现对象 repr
         self.assertNotIn("object at 0x", str(summary))
+
+
+class VerifyBindingsTest(unittest.TestCase):
+    """迁移护栏：runtime 字段必须与局部变量指向同一对象。"""
+
+    def setUp(self) -> None:
+        self.mission = _Mission()
+        self.store = object()
+        self.runtime = MissionRuntime(mission=self.mission, store=self.store)
+
+    def test_same_object_reports_true(self) -> None:
+        report = verify_bindings(
+            self.runtime, mission=self.mission, store=self.store,
+        )
+        self.assertEqual(report, {"mission": True, "store": True})
+
+    def test_forked_object_reports_false(self) -> None:
+        other = object()
+        report = verify_bindings(self.runtime, store=other)
+        self.assertEqual(report, {"store": False})
+
+    def test_missing_field_reports_false(self) -> None:
+        report = verify_bindings(self.runtime, not_a_field=object())
+        self.assertEqual(report, {"not_a_field": False})
+
+    def test_none_field_compared_by_identity(self) -> None:
+        # workspace 未挂载时为 None：传 None 应判一致，传对象应判分叉
+        self.assertTrue(verify_bindings(self.runtime, workspace=None)["workspace"])
+        self.assertFalse(verify_bindings(self.runtime, workspace=object())["workspace"])
 
 
 if __name__ == "__main__":

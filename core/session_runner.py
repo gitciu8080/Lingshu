@@ -111,3 +111,20 @@ class MissionRuntime:
 #    先落 agent_state 快照再释放 runtime，新消息按快照重建（复用
 #    run_mission(restored_agent_state=...)）。
 # 4. 回收只依赖单调时钟；`should_recycle` 是唯一判据，不要在别处另算。
+
+
+def verify_bindings(runtime: MissionRuntime, **expected: Any) -> dict[str, bool]:
+    """校验 runtime 字段与调用方局部变量指向同一对象。
+
+    迁移期最容易出现的中间态是"一半读 runtime、一半读局部变量"——只要两边
+    指向同一对象就无害，一旦分叉就是读旧状态。这个检查把分叉变成可见的问题，
+    调用方应在 prepare 结束时跑一次并记审计（不抛异常，避免把检查本身变成
+    新的故障点）。
+
+    Returns:
+        字段名 → 是否一致；缺失字段返回 False。
+    """
+    return {
+        name: getattr(runtime, name, None) is value
+        for name, value in expected.items()
+    }
