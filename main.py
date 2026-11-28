@@ -2114,6 +2114,9 @@ async def run_mission(
 
     # ── 人工审批协调器（首次进入攻击阶段前的人工闸门） ──
     approval_broker = _ApprovalBroker(event_callback, input_queue)
+    # 常驻容器挂载点 1/4：审批 broker 必须跨回合存活，否则挂起的审批会随
+    # 回合结束丢失。挂载后读取方仍用局部变量，行为不变。
+    mission_runtime.approval_broker = approval_broker
     if run_mode == "fast" and mission.mission_mode == "ctf":
         # 快速模式：CTF 靶机为短生命周期沙箱，exploitation 审批自动预置
         # （审计可追溯）。**仅限 ctf**——fast 同样支持 incident_response 与
