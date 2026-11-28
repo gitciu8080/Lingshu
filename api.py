@@ -3937,6 +3937,7 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
     session_file = _sessions_dir / f"{session_id}.json"
     if not session_file.is_file():
         return {"session_id": session_id, "assets": [], "endpoints": [],
+                "attempts": [],
                 "attack_chain": [], "hypotheses": [], "findings": [],
                 "iocs": [], "verdicts": []}
 
@@ -3959,6 +3960,8 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
         "assets": mission.get("assets") or [],
         # 端点层：资产之下的具体路径/方法/状态码——测绘视图与发现回连都靠它
         "endpoints": mission.get("endpoints") or [],
+        # 行动时间线：每次专家派遣的起止时间与信息增益（AttemptRecord）
+        "attempts": mission.get("attempts") or [],
         "attack_chain": mission.get("attack_chain") or [],
         "hypotheses": mission.get("hypotheses") or [],
         "findings": mission.get("findings") or [],

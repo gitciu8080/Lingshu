@@ -139,6 +139,9 @@ export type SessionIntel = {
   endpoints?: { id: string; host: string; port: number | null; scheme?: string;
     path: string; method: string; status?: number | null; title?: string;
     params?: string[]; source?: string; evidence_ids?: string[] }[];
+  attempts?: { id: string; action_type: string; agent: string; target: string;
+    status: string; information_gain?: string; result_summary?: string;
+    started_at?: string; completed_at?: string }[];
   attack_chain: { objective?: string; report?: string; service?: string;
                   cve?: string; timestamp?: string }[];
   hypotheses: { id?: string; statement?: string; status?: string;
@@ -152,7 +155,7 @@ export type SessionIntel = {
     verification?: { status?: string } | null }[];
 };
 
-function useSessionIntel(sessionId: string) {
+function useSessionIntel(sessionId: string, tick = 0) {
   const [intel, setIntel] = useState<SessionIntel | null>(null);
   const [loading, setLoading] = useState(false);
   useEffect(() => {
@@ -164,7 +167,7 @@ function useSessionIntel(sessionId: string) {
       .catch(() => { if (!cancelled) setIntel(null); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [sessionId]);
+  }, [sessionId, tick]);
   return { intel, loading };
 }
 
@@ -542,10 +545,22 @@ function saveBlob(name: string, blob: Blob): void {
   URL.revokeObjectURL(url);
 }
 
+function attemptDuration(start?: string, end?: string): string {
+  if (!start || !end) return "—";
+  const ms = new Date(end).getTime() - new Date(start).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  return ms < 1000 ? "<1s" : `${Math.round(ms / 1000)}s`;
+}
+
+const ATTEMPT_STATUS_LABELS: Record<string, string> = {
+  running: "进行中", success: "成功", failure: "失败", interrupted: "中断",
+};
+
 export function ReportsView({ sessions, activeId, onSelect }: {
   sessions: Session[]; activeId: string; onSelect: (id: string) => void;
 }) {
   const { intel, loading } = useSessionIntel(activeId);
+  const attempts = intel?.attempts ?? [];
   const [summary, setSummary] = useState("");
   const [artifacts, setArtifacts] = useState<
     { path: string; size: number; modified_at: string }[]
@@ -611,6 +626,35 @@ export function ReportsView({ sessions, activeId, onSelect }: {
         <EmptyHint text="加载中…" />
       ) : (
         <>
+          {attempts.length ? (
+            <section className="report-card">
+              <header>行动时间线 <span>{attempts.length}</span></header>
+              <div className="superadmin-table-wrap">
+                <table className="superadmin-table">
+                  <thead>
+                    <tr>
+                      <th>开始</th><th>动作</th><th>专家</th><th>目标</th>
+                      <th>状态</th><th>耗时</th><th>信息增益</th><th>结果</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {attempts.slice(-40).reverse().map((item) => (
+                      <tr key={item.id}>
+                        <td>{item.started_at ? item.started_at.slice(11, 19) : "—"}</td>
+                        <td><code>{item.action_type}</code></td>
+                        <td>{item.agent}</td>
+                        <td>{item.target}</td>
+                        <td>{ATTEMPT_STATUS_LABELS[item.status] || item.status}</td>
+                        <td>{attemptDuration(item.started_at, item.completed_at)}</td>
+                        <td>{item.information_gain || "—"}</td>
+                        <td>{(item.result_summary || "").slice(0, 80) || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ) : null}
           <div className="reports-grid">
             <section className="report-card">
               <header>测评报告正文 {summary ? "" : "（暂无，任务收尾后生成）"}</header>
@@ -685,8 +729,18 @@ function groupKey(host: string): string {
 export function MappingView({ sessions, activeId, onSelect }: {
   sessions: Session[]; activeId: string; onSelect: (id: string) => void;
 }) {
-  const { intel, loading } = useSessionIntel(activeId);
+  const [tick, setTick] = useState(0);
+  const { intel, loading } = useSessionIntel(activeId, tick);
   const [layout, setLayout] = useState<"grouped" | "tree">("grouped");
+  const [hostFilter, setHostFilter] = useState("");
+  const [query, setQuery] = useState("");
+  const activeSession = sessions.find((item) => item.id === activeId);
+  // 端点是在专家报告落库时增量出现的：运行中每 20 秒重取，结束后不再轮询。
+  useEffect(() => {
+    if (!activeId || !activeSession?.is_live) return;
+    const timer = window.setInterval(() => setTick((value) => value + 1), 20000);
+    return () => window.clearInterval(timer);
+  }, [activeId, activeSession?.is_live]);
   const graph = useMemo(() => {
     if (!intel || !intel.assets.length) return null;
     const groups = new Map<string, typeof intel.assets>();
@@ -740,6 +794,21 @@ export function MappingView({ sessions, activeId, onSelect }: {
 
   // intel 可能为 null（未选会话/加载失败）；端点表直接消费这一份快照。
   const endpoints = intel?.endpoints ?? [];
+  const hostOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const endpoint of intel?.endpoints ?? []) {
+      counts.set(endpoint.host, (counts.get(endpoint.host) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [intel]);
+  const needle = query.trim().toLowerCase();
+  const visibleEndpoints = endpoints.filter((endpoint) => {
+    if (hostFilter && endpoint.host !== hostFilter) return false;
+    if (!needle) return true;
+    return `${endpoint.host}${endpoint.port ?? ""}${endpoint.path}${endpoint.title || ""}`
+      .toLowerCase()
+      .includes(needle);
+  });
 
   return (
     <>
@@ -790,14 +859,41 @@ export function MappingView({ sessions, activeId, onSelect }: {
           )}
           {endpoints.length ? (
             <section className="dash-card dash-wide">
-              <header>端点（{endpoints.length}）</header>
+              <header>端点（{visibleEndpoints.length}/{endpoints.length}）</header>
+              <div className="map-toolbar">
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索路径 / 标题 / 主机…"
+                  style={{ minWidth: 220, padding: "4px 8px" }}
+                />
+                <button type="button" className="quiet-button"
+                  onClick={() => setTick((value) => value + 1)}>
+                  刷新
+                </button>
+                {activeSession?.is_live ? <span className="chip">运行中 · 每 20s 刷新</span> : null}
+              </div>
+              <div className="map-toolbar">
+                <button type="button" className="chip"
+                  style={{ borderColor: hostFilter ? undefined : "var(--accent)" }}
+                  onClick={() => setHostFilter("")}>
+                  全部（{endpoints.length}）
+                </button>
+                {hostOptions.slice(0, 12).map(([host, count]) => (
+                  <button key={host} type="button" className="chip"
+                    style={{ borderColor: hostFilter === host ? "var(--accent)" : undefined }}
+                    onClick={() => setHostFilter(hostFilter === host ? "" : host)}>
+                    {host}（{count}）
+                  </button>
+                ))}
+              </div>
               <div className="superadmin-table-wrap">
                 <table className="superadmin-table">
                   <thead>
                     <tr><th>方法</th><th>主机</th><th>路径</th><th>状态</th><th>标题</th><th>参数</th></tr>
                   </thead>
                   <tbody>
-                    {endpoints.slice(0, 200).map((ep) => (
+                    {visibleEndpoints.slice(0, 300).map((ep) => (
                       <tr key={ep.id}>
                         <td><code>{ep.method}</code></td>
                         <td>{ep.host}{ep.port ? `:${ep.port}` : ""}</td>
@@ -810,6 +906,9 @@ export function MappingView({ sessions, activeId, onSelect }: {
                   </tbody>
                 </table>
               </div>
+              {!visibleEndpoints.length && (
+                <p className="empty-note">没有匹配的端点；清空搜索或切换主机筛选。</p>
+              )}
             </section>
           ) : null}
         </>

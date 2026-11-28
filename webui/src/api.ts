@@ -562,6 +562,9 @@ export const api = {
       endpoints: { id: string; host: string; port: number | null; scheme?: string;
         path: string; method: string; status?: number | null; title?: string;
         params?: string[]; source?: string; evidence_ids?: string[] }[];
+      attempts: { id: string; action_type: string; agent: string; target: string;
+        status: string; information_gain?: string; result_summary?: string;
+        started_at?: string; completed_at?: string }[];
       attack_chain: { objective?: string; report?: string; service?: string;
         cve?: string }[];
       hypotheses: { id?: string; statement?: string; status?: string }[];
