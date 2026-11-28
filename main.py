@@ -3638,6 +3638,10 @@ async def run_mission(
             ),
         )
 
+        # 常驻容器挂载点 2/4：蓝队专家。hunt/detect 在两种模式下共用，
+        # 物化后跨回合复用；attack/reserve 在各自构造处另行挂载。
+        mission_runtime.experts = {"hunt": hunt, "detect": detect}
+
         # ── 9. 主调度 Agent ──
         # standard：Orchestrator（完整工作流的唯一调度者）。
         # fast：快速模式指挥官（Captain）——单 Agent 持 spawn_expert 派工 +
