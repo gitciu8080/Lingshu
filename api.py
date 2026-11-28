@@ -51,8 +51,10 @@ from core.auth import (
     TokenResponse,
 )
 
-from main import run_mission
+from main import release_mission_runtime, run_mission
 from core.config import RuntimeConfig
+from core.resident import ResidentRegistry
+from core.session_runner import SessionRunner
 from core.workspace_service import get_workspace_service, WorkspaceCapacityError
 from core.TaskState import MissionStore, infer_exploitation_approval_status
 from LLM.model import create_model, set_usage_context
@@ -187,6 +189,19 @@ _TERMINAL_CTX_LIMIT = 300
 _sessions_dir = _PROJECT_ROOT / ".TaskMemory" / "sessions"
 _sessions_dir.mkdir(parents=True, exist_ok=True)
 
+# ── 常驻会话（SessionRunner）──────────────────────────────
+# 任务结束后容器不立即释放：下一条消息直接复用已物化的专家与工作区，省掉
+# 2~5 秒冷启动。idle 超过 TTL 由 workspace janitor 统一回收（先快照已在
+# run_mission 收尾完成）。LINGSHU_SESSION_RESIDENT=0 可退回一次性行为。
+_RESIDENT_SESSIONS = os.getenv("LINGSHU_SESSION_RESIDENT", "1").strip() != "0"
+try:
+    _RESIDENT_TTL_SECONDS = float(os.getenv("LINGSHU_SESSION_IDLE_TTL_SECONDS", "1800"))
+    _RESIDENT_MAX = max(8, int(os.getenv("LINGSHU_SESSION_RESIDENT_MAX", "64")))
+except ValueError:  # 配错不该阻止服务启动
+    _RESIDENT_TTL_SECONDS = 1800.0
+    _RESIDENT_MAX = 64
+_resident = ResidentRegistry()
+
 _STREAM_BUFFER_MAX_CHARS = max(
     16_384, int(os.getenv("LINGSHU_STREAM_BUFFER_MAX_CHARS", "1048576")),
 )
@@ -271,6 +286,24 @@ def _protected_upload_paths() -> set[Path]:
     return protected
 
 
+async def _recycle_resident_entry(entry) -> None:
+    """TTL 到期回收一个常驻会话：关 MCP 会话、释放工作区、清引用。"""
+    try:
+        await release_mission_runtime(entry.runner.runtime)
+    except Exception:  # noqa: BLE001 - 单个会话失败不阻断整轮回收
+        logger.exception("常驻容器释放失败: %s", entry.session_id)
+    try:
+        service = get_workspace_service()
+        await service.unpin(entry.user_id, entry.session_id)
+        await service.close_one(entry.user_id, entry.session_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("常驻会话工作区关闭失败: %s", entry.session_id)
+    logger.info(
+        "常驻会话回收: %s（空闲 TTL %.0fs）",
+        entry.session_id, entry.runner.idle_ttl_seconds,
+    )
+
+
 async def _workspace_janitor_loop() -> None:
     interval = max(
         30.0,
@@ -283,6 +316,13 @@ async def _workspace_janitor_loop() -> None:
     last_retention = 0.0
     while True:
         try:
+            # 常驻会话 TTL 回收：先于 workspace janitor，刚释放的工作区在
+            # 同一轮里就不再受 pin 保护。条目超上限时按最久未用淘汰。
+            for entry in _resident.sweep():
+                await _recycle_resident_entry(entry)
+            for entry in _resident.trim(_RESIDENT_MAX):
+                logger.info("常驻会话超过上限，淘汰最久未用: %s", entry.session_id)
+                await _recycle_resident_entry(entry)
             protected = await asyncio.to_thread(_protected_upload_paths)
             result = await service.run_janitor(
                 upload_root=_upload_dir,
@@ -789,6 +829,73 @@ def _save_long_term_memory(session_id, target, goal, phase, success, flag, summa
 
 # ── 运行并清理 ──
 
+def _remember_resident(
+    session_id: str,
+    ctx: SessionContext,
+    runtime_sink: dict[str, Any],
+    runner: SessionRunner | None,
+) -> SessionRunner | None:
+    """把本回合的容器收回常驻表；无容器（未开常驻/提前返回）时返回 None。"""
+    if not _RESIDENT_SESSIONS:
+        return None
+    runtime = runtime_sink.get("runtime")
+    if runtime is None:
+        # 本回合没有真正执行（终态早返回等）：把原容器按原样放回，别让它
+        # 停在 active 状态——否则永远不会被 TTL 回收。
+        if runner is not None:
+            try:
+                runner.end_turn()
+            except RuntimeError:
+                return None
+            _resident.put(session_id, runner, user_id=ctx.user_id)
+        return runner
+    if runner is None or runner.runtime is not runtime:
+        # 首回合，或复用判定失败后被替换成了新容器：重开一个 runner。
+        runner = SessionRunner(
+            runtime=runtime, idle_ttl_seconds=_RESIDENT_TTL_SECONDS,
+        )
+        try:
+            runner.begin_turn()
+        except RuntimeError:
+            return None
+    try:
+        runner.end_turn()
+    except RuntimeError:
+        return None
+    _resident.put(session_id, runner, user_id=ctx.user_id)
+    logger.info(
+        "会话转入常驻: %s turns=%d experts=%s",
+        session_id, runner.runtime.turns, sorted(runner.runtime.experts),
+    )
+    return runner
+
+
+async def _release_session_resources(
+    session_id: str,
+    user_id: int | None,
+    runtime: Any | None = None,
+) -> None:
+    """释放常驻容器与工作区（回收/异常/删除会话共用）。
+
+    runtime 参数用于"本回合刚建好但没来得及入表"的容器（sink 在异常路径下
+    只在这个局部变量里）；否则回退到注册表里的条目。
+    """
+    entry = _resident.pop(session_id)
+    if runtime is None and entry is not None:
+        runtime = entry.runner.runtime
+    if runtime is not None:
+        try:
+            await release_mission_runtime(runtime)
+        except Exception:  # noqa: BLE001
+            logger.exception("释放常驻容器失败: %s", session_id)
+    try:
+        service = get_workspace_service()
+        await service.unpin(user_id, session_id)
+        await service.close_one(user_id, session_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("关闭会话工作区失败: %s", session_id)
+
+
 async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, goal: str,
                            model_ver: str, provider: str, callback, initial_context: str | None = None,
                            thinking_intensity: str = "medium",
@@ -810,6 +917,21 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
     success = None
     mission_state = None
     mission_end_sent = False
+    # 常驻复用：上回合保留的容器直接拿来跑。keep_runtime 同时打开，释放动作
+    # 交给 TTL 回收；本回合异常时立即释放，避免留下无人持有的半开容器。
+    resident_entry = _resident.get(session_id) if _RESIDENT_SESSIONS else None
+    turn_runner = resident_entry.runner if resident_entry is not None else None
+    existing_runtime = None
+    if turn_runner is not None:
+        try:
+            turn_runner.begin_turn()
+            existing_runtime = turn_runner.runtime
+        except RuntimeError:
+            # 状态不允许开回合（已回收/仍在跑）：丢弃旧容器，按磁盘重建。
+            _resident.pop(session_id)
+            turn_runner = None
+    runtime_sink: dict[str, Any] = {}
+    turn_completed = False
     try:
         mission_state = await run_mission(
             target=target, goal=goal, model_ver=model_ver,
@@ -836,7 +958,32 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
             token_soft_budget=token_soft_budget,
             mission_mode=mission_mode,
             auto_scope_expand=auto_scope_expand,
+            existing_runtime=existing_runtime,
+            keep_runtime=_RESIDENT_SESSIONS,
+            runtime_sink=runtime_sink,
         )
+        turn_completed = True
+        new_runtime = runtime_sink.get("runtime")
+        if (
+            new_runtime is not None
+            and existing_runtime is not None
+            and new_runtime is not existing_runtime
+        ):
+            # 复用判定失败（磁盘被外部改过）：旧容器作废，避免两个容器并存
+            # 各持一份专家句柄。工作区不动——新回合还在用同一份。
+            try:
+                await release_mission_runtime(existing_runtime)
+            except Exception:  # noqa: BLE001
+                logger.exception("释放被替换的常驻容器失败: %s", session_id)
+        stored = _remember_resident(session_id, ctx, runtime_sink, turn_runner)
+        if stored is None and runtime_sink.get("runtime") is not None:
+            # 入表失败（状态机拒绝等）：容器已无人持有，立即释放，别等泄漏。
+            try:
+                await _release_session_resources(
+                    session_id, ctx.user_id, runtime_sink.get("runtime"),
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("入表失败后释放常驻容器失败: %s", session_id)
         # 如果 Orchestrator 已经确定完成并取得 Flag，迟到的前端取消请求不得覆盖成功终态。
         mission_completed = bool(
             getattr(mission_state, "success", False)
@@ -932,6 +1079,15 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
         if isinstance(exc, KeyboardInterrupt):
             raise
     finally:
+        # 回合未正常完成：run_mission 因 keep_runtime 跳过了释放，这里补上，
+        # 否则容器/工作区无人持有。释放失败不得中断后面的落库与事件收尾。
+        if not turn_completed and _RESIDENT_SESSIONS:
+            try:
+                await _release_session_resources(
+                    session_id, ctx.user_id, runtime_sink.get("runtime"),
+                )
+            except BaseException:  # noqa: BLE001 - 含取消，收尾优先
+                logger.exception("回合异常释放常驻资源失败: %s", session_id)
         if mission_state is None or status_val == "cancelled":
             existing = await asyncio.to_thread(session_store.get_session, session_id) or {}
             current_title = str(existing.get("title") or "安全测试任务")
@@ -1106,6 +1262,13 @@ async def _app_lifespan(_: FastAPI):
             with suppress(asyncio.CancelledError):
                 await _workspace_janitor_task
             _workspace_janitor_task = None
+        # 常驻容器：退出前关闭 Attack/Reserve 的 MCP 会话；工作区由
+        # close_all 统一关闭。clear() 保证条目不会在关闭后仍被复用。
+        for entry in _resident.clear():
+            try:
+                await release_mission_runtime(entry.runner.runtime)
+            except Exception:  # noqa: BLE001 - 退出路径尽力而为
+                logger.exception("退出时释放常驻容器失败: %s", entry.session_id)
         await get_workspace_service().close_all()
         await ps.stop_persistence()
         await antsword.stop()
@@ -3767,6 +3930,13 @@ async def delete_session(session_id: str, current_user: dict = Depends(get_curre
                 await term_ctx.qa_task
             except (asyncio.CancelledError, Exception):
                 pass
+    # 常驻容器：删除会话后绝不能再被复用——它持有即将被搬到 trash 的工作区。
+    resident = _resident.pop(session_id)
+    if resident is not None:
+        try:
+            await release_mission_runtime(resident.runner.runtime)
+        except Exception:  # noqa: BLE001 - 删除流程不因释放失败中断
+            logger.exception("删除会话时释放常驻容器失败: %s", session_id)
     # v0.3.0：关闭并原子移动 Workspace 到 trash（MCP 随 close 释放）
     svc = get_workspace_service()
     trash_path: Path | None = None

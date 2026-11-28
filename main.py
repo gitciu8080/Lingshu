@@ -1830,11 +1830,11 @@ async def run_mission(
       2. 准备工作目录（归档目标安全解压）
       3. 初始题型分类（classify，供 Brain 与 Attack 参考）
       4. 初始化运行时配置与任务状态，持久化到 .TaskMemory/
-      5. 创建模型与基础 Agent（Brain / Analysis）
-      6. 按目标类型路由创建 Recon（网络侦察 或 文件 triage）
-      7. Brain 制定战略计划（可提出题型修正建议，但无权修改）
-      8. 延迟创建 Attack（等待可能的 reclassify 结果）
-      9. Orchestrator 主循环调度，直至任务进入终态
+  5. 创建模型与基础 Agent（Brain / Analysis）
+  6. 按目标类型路由创建 Recon（网络侦察 或 文件 triage）
+  7. Brain 制定战略计划（可提出题型修正建议，但无权修改）
+  8. 延迟创建 Attack（等待可能的 reclassify 结果）
+  9. Orchestrator 主循环调度，直至任务进入终态
 
     Args:
         target: 授权目标，支持 IP / IP:端口 / 主机名 / 文件路径等
@@ -4626,6 +4626,24 @@ async def run_mission(
                 await consumer_task
             except asyncio.CancelledError:
                 pass
+
+
+async def release_mission_runtime(runtime: MissionRuntime) -> None:
+    """释放一个不再复用的常驻容器（SessionRunner.recycle 之后调用）。
+
+    与 run_mission 的 finally 保持同一套释放动作：关闭 Attack/Reserve 持有的
+    AntSword/IDA/GDB MCP 会话。工作区由调用方按 (user_id, session_id) 释放——
+    runtime 本身不记这两个字段。释放后清空专家/模型引用，误用会立刻报错，
+    而不是拿着已关闭的句柄静默失败。
+    """
+    experts = getattr(runtime, "experts", None) or {}
+    await close_attack_agent(experts.get("attack"))
+    await close_reverse_agent(experts.get("reserve"))
+    experts.clear()
+    models = getattr(runtime, "models", None)
+    if models is not None:
+        models.clear()
+    runtime.workspace = None
 
 
 def build_parser() -> argparse.ArgumentParser:
