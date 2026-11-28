@@ -1011,3 +1011,7 @@ html{font-size:16px}body,button,input,textarea,select{font-family:Inter,-apple-s
   .agent-body pre{overflow-x:auto}
   .dash-scroll{max-height:none}
 }
+
+/* 工具结果回填元数据（result_chars/result_field 由后端下发） */
+.tool-history-detail>label{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.tool-history-detail>label .tool-result-meta{font-style:normal;font-size:10px;color:var(--dim);letter-spacing:.3px;white-space:nowrap}

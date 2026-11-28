@@ -16,6 +16,7 @@ from agentscope.agent import Agent, ReActConfig
 from agentscope.message import UserMsg
 
 from agent.context import build_agent_context_config
+from agent.evidence import register_expert_report
 from agent.prompt_loader import load_prompt
 from Tools.tool_catalog import create_tool_catalog_tools
 from Tools.tooling import (
@@ -74,6 +75,7 @@ def create_fast_captain_agent(
     state: Any = None,
     artifact_root: Any = None,
     qa_readonly: bool = False,
+    role_locks: dict[str, Any] | None = None,
 ) -> Agent:
     """装配快速模式指挥官。
 
@@ -85,9 +87,10 @@ def create_fast_captain_agent(
     """
     from core.TaskState import Phase  # 延迟导入防环
 
-    # 后台专家状态：同一专家实例并发 reply 不安全（Agent state 无并发保护），
-    # 因此按 role 忙碌互斥；不同 role 是不同实例，天然可并行。
-    bg_state: dict[str, Any] = {"ready": [], "running": {}, "busy_roles": set()}
+    # 后台专家状态：同一专家**实例**并发 reply 不安全（Agent state 无并发保护），
+    # 因此按实例加锁而不是按 role——本任务只装配单一侦察能力时，triage 与 recon
+    # 会指向同一个 LazyAgent，按 role 判忙会让两个角色同时打到同一实例上。
+    bg_state: dict[str, Any] = {"ready": [], "running": {}, "busy": {}}
     _BG_LIMIT = 2  # 后台并发专家上限
 
     def _note_report(role: str, objective: str, report_text: str) -> None:
@@ -109,8 +112,9 @@ def create_fast_captain_agent(
             background=background,
         )
         store.save(mission)
-        try:
-            report = await run_expert_reply_with_continuation(
+
+        async def _reply() -> Any:
+            return await run_expert_reply_with_continuation(
                 expert,
                 UserMsg(
                     name=FAST_CAPTAIN_EXPERT,
@@ -124,25 +128,44 @@ def create_fast_captain_agent(
                 on_event=event_callback,
                 label=expert.name,
             )
+
+        # 共享单实例专家（如 analysis）必须与 Attack/Reserve 用同一把锁，
+        # 否则后台并行时会对同一个 Agent 并发 reply。
+        lock = (role_locks or {}).get(key)
+        try:
+            if lock is None:
+                report = await _reply()
+            else:
+                async with lock:
+                    report = await _reply()
         except Exception as exc:  # noqa: BLE001 - 专家失败返回给指挥官决策
             mission.record("Orchestrator", "expert_failed", role=key, error=str(exc)[:300])
             store.save(mission)
             return f"专家执行失败：{exc}。请调整目标重派或换角色。"
         report_text = str(report or "").strip()
-        # 报告即结论：flag 候选顺手登记（先挂证据再记事实，满足审计约束），
-        # 指挥官据此收尾。
+        # 报告即结论：每份专家报告都登记证据（此前只登记 flag 候选，fast 任务
+        # 虽有哈希事件链却无法按证据回溯）。侦察/体检类报告额外做确定性事实与
+        # 资产抽取——与标准模式 dispatch_recon 的登记语义对齐。
+        registration = register_expert_report(
+            mission,
+            store,
+            source=f"fast:{key}",
+            kind="expert_report",
+            report=report_text,
+            category=str((mission.category_decision or {}).get("primary") or ""),
+            confidence=0.8,
+            finding_label=f"Fast/{key}",
+            extract_signal_facts=key in {"recon", "triage"},
+            extract_asset_records=key in {"recon", "triage"},
+            checkpoint_reason=f"fast_expert_report_{key}",
+        )
         flag_match = re.search(
             r"(?:[A-Za-z0-9_]+)?flag\{[^{}\r\n]+\}", report_text, re.IGNORECASE,
         )
         if flag_match and not mission.flag:
-            evidence = mission.add_evidence(
-                f"fast:{key}", "expert_report",
-                f"{expert.name} 报告中发现 Flag 候选: {flag_match.group(0)}",
-                confidence=0.85,
-            )
             mission.add_fact(
                 f"专家报告中发现 Flag 候选: {flag_match.group(0)}", "fast_mode",
-                [evidence.id], confidence=0.85,
+                [registration["evidence_id"]], confidence=0.85,
             )
             store.save(mission)
         if background:
@@ -158,7 +181,8 @@ def create_fast_captain_agent(
         return report_text or "（专家未返回报告，请重派或换角色）"
 
     async def _background_worker(handle: str, key: str, objective: str) -> None:
-        bg_state["busy_roles"].add(key)
+        # busy 占位由 spawn_expert 在 create_task 前完成，这里只负责释放。
+        instance_key = id(experts[key])
         try:
             await _run_expert(key, objective, background=True)
         except asyncio.CancelledError:
@@ -173,7 +197,7 @@ def create_fast_captain_agent(
             store.save(mission)
             _note_report(key, objective, f"[后台执行失败] {exc}")
         finally:
-            bg_state["busy_roles"].discard(key)
+            bg_state["busy"].pop(instance_key, None)
             bg_state["running"].pop(handle, None)
 
     async def spawn_expert(role: str, objective: str, background: bool = False) -> str:
@@ -182,8 +206,8 @@ def create_fast_captain_agent(
         Args:
             role: 专家角色，可选 attack/reverse/triage/recon/analysis。
             objective: 一句话聚焦目标，必须自包含（专家看不到指挥官对话）。
-            background: True 时立即返回句柄、专家转入后台执行（不同角色可
-                并行）；报告完成后经 check_experts 收取。同一角色同一时刻
+            background: True 时立即返回句柄、专家转入后台执行（不同实例可
+                并行）；报告完成后经 check_experts 收取。同一实例同一时刻
                 只能执行一个任务。
         """
         key = str(role or "").strip().lower()
@@ -194,10 +218,17 @@ def create_fast_captain_agent(
             )
         if not str(objective or "").strip():
             return "objective 不能为空：请给出一句自包含的聚焦任务描述。"
-        if key in bg_state["busy_roles"]:
+        occupant = bg_state["busy"].get(id(experts[key]))
+        if occupant is not None:
+            if occupant == key:
+                return (
+                    f"专家 {key} 正在执行任务（同一专家不能并行处理两个任务）。"
+                    "请改派其它角色，或调用 check_experts(wait=true) 等待其完成。"
+                )
             return (
-                f"专家 {key} 正在执行任务（同一专家不能并行处理两个任务）。"
-                "请改派其它角色，或调用 check_experts(wait=true) 等待其完成。"
+                f"专家 {key} 与正在执行的 {occupant} 指向同一个 Agent 实例"
+                "（本任务只装配了一个可用侦察能力），不能并行。"
+                "请先 check_experts(wait=true) 收取报告，或改派其它角色。"
             )
         if background:
             if len(bg_state["running"]) >= _BG_LIMIT:
@@ -206,10 +237,18 @@ def create_fast_captain_agent(
                     "收取已完成报告，或等待运行中的任务结束。"
                 )
             handle = f"{key}#{len(bg_state['running']) + len(bg_state['ready']) + 1}"
-            task = asyncio.create_task(
-                _background_worker(handle, key, str(objective)),
-                name=f"fast-expert:{handle}",
-            )
+            # 占位必须在 create_task 之前：worker 要等到下一次事件循环才真正
+            # 开始执行，同一批工具调用里紧接着派另一个角色会看到"实例空闲"，
+            # 两个任务打同一实例——这正是按实例互斥要挡的并发。
+            bg_state["busy"][id(experts[key])] = key
+            try:
+                task = asyncio.create_task(
+                    _background_worker(handle, key, str(objective)),
+                    name=f"fast-expert:{handle}",
+                )
+            except Exception:
+                bg_state["busy"].pop(id(experts[key]), None)
+                raise
             bg_state["running"][handle] = {
                 "role": key, "objective": str(objective)[:200], "task": task,
             }

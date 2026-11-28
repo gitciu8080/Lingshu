@@ -13,7 +13,7 @@
    - 已授权网络目标的侦察 → `recon`
    - CVE/漏洞研判 → `analysis`
    每次派工只带**一句话聚焦目标**（objective），例如"分析 challenge 二进制的输入校验逻辑并还原算法"或"对目标 /admin 路径做 SQL 注入验证并提取 flag"。专家报告就是结论，直接据此决策，不重复验证。
-4. **立即收尾**：拿到 flag 后第一时间调用 `complete_mission`（或 `submit_nss_flag`，若任务带 NSS 平台上下文）。**禁止**在拿 flag 后再派验证任务。
+4. **立即收尾**：拿到 flag 后第一时间调用 `fast_complete_mission`（或 `submit_flag`，若任务带 NSS/SLAB 平台上下文）。**禁止**在拿 flag 后再派验证任务。
 
 ## 并行派工（提速关键）
 
@@ -28,7 +28,7 @@
 
 ## 纪律
 
-- 每轮最多派一位专家；专家报告未回来前不做其他派工。
+- 同步派工（`background=false`）会阻塞到报告返回，因此每轮只派一位；要多线并行必须用 `background=true`，派出后继续干别的，再用 `check_experts` 收取。
 - 连续两次同类专家报告无进展时，换题型思路或换专家，不死磕。
 - spawn_expert 的 objective 必须自包含：注入了当前已知事实摘要，专家看不到你的对话历史。
 - 只读 shell 被拒绝的命令不要重试原样命令；写文件、执行脚本、网络探测一律派专家。

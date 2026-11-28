@@ -872,6 +872,11 @@ const ToolHistoryEntry = memo(function ToolHistoryEntry({
   const toolName = String(data.tool_name || "执行工具");
   const args = String(data.full_args || "");
   const output = String(data.output || "");
+  // 后端在 tool_call_end 里已经带了回填元数据（main.py 的 result_* 三字段），
+  // 但此前前端完全没用——面板看不出"结果到底回没回来、多大、来自哪个字段"。
+  const resultChars = Number(data.result_chars || 0);
+  const resultField = String(data.result_field || "");
+  const resultReturned = Boolean(data.result_returned);
   const formatArgs = (raw: unknown) => {
     const text = String(raw || "").trim();
     if (!text) return null;
@@ -895,13 +900,27 @@ const ToolHistoryEntry = memo(function ToolHistoryEntry({
         <div className="tool-history-detail">
           <label>调用参数</label>
           {formatArgs(args) || <em>未提供参数</em>}
-          {output && (
-            <>
-              <label>工具结果</label>
-              <div className="tool-history-output">
-                <MarkdownContent>{output}</MarkdownContent>
-              </div>
-            </>
+          <label>
+            工具结果
+            {resultReturned && resultChars > 0 && (
+              <em className="tool-result-meta">
+                {resultChars.toLocaleString()} 字符
+                {resultField || "未知"}
+              </em>
+            )}
+          </label>
+          {output ? (
+            <div className="tool-history-output">
+              <MarkdownContent>{output}</MarkdownContent>
+            </div>
+          ) : resultChars > 0 ? (
+            <p className="empty-note">
+              结果未内联（{resultChars.toLocaleString()} 字符，来源
+              {resultField || "未知"}）：完整 stdout/stderr 在该会话工作区的
+              artifacts/&lt;角色&gt;/tool-*/ 下。
+            </p>
+          ) : (
+            <p className="empty-note">该工具未返回文本结果。</p>
           )}
         </div>
       )}

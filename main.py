@@ -2073,9 +2073,11 @@ async def run_mission(
 
     # ── 人工审批协调器（首次进入攻击阶段前的人工闸门） ──
     approval_broker = _ApprovalBroker(event_callback, input_queue)
-    if run_mode == "fast":
+    if run_mode == "fast" and mission.mission_mode == "ctf":
         # 快速模式：CTF 靶机为短生命周期沙箱，exploitation 审批自动预置
-        # （审计可追溯）；标准模式审批语义不变。
+        # （审计可追溯）。**仅限 ctf**——fast 同样支持 incident_response 与
+        # 授权渗透，那两类场景自动放行 WebShell 写/执行在语义上不成立：
+        # 取证要求只读保全，授权渗透要求人工闸门。
         if not mission.exploitation_approved:
             mission.exploitation_approved = True
             mission.exploitation_approval_status = "approved"
@@ -2085,6 +2087,14 @@ async def run_mission(
                 reason="快速模式预置审批（CTF 沙箱场景）",
             )
             store.save(mission)
+    elif run_mode == "fast":
+        # 非 ctf 的 fast 任务保持未审批：需审批的动作（AntSword 写/执行等）
+        # 会被拒，属 fail-safe。fast 没有审批请求工具，不提供自动放行。
+        mission.record(
+            "system", "exploitation_auto_approval_skipped",
+            mission_mode=mission.mission_mode,
+            reason="仅 ctf 快速模式自动预置利用审批",
+        )
 
     # 任务书声明的网络目标采用惰性范围审批（5e19dc2a 复盘）：启动不再阻塞
     # 等待人工决议，本地附件分析/Brain 规划先行；首次需要网络侦察/攻击时由
@@ -3596,6 +3606,9 @@ async def run_mission(
                     if use_v2_workspace else None
                 ),
                 artifact_root=ws_root,
+                # analysis 是单实例共享专家：Attack/Reserve 内部调用会拿这把锁，
+                # 指挥官后台派工必须共用同一把，否则并发 reply。
+                role_locks={"analysis": analysis_lock},
             )
             main_agent_prefix = "[Captain] "
             dispatch_hint = "spawn_expert 派出合适专家，或 fast_complete_mission 收尾"

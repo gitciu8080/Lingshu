@@ -488,7 +488,21 @@ def reset_expert_context(agent: Agent) -> bool:
     专家按"每次派遣独立简报"设计（target_info + 差量 Facts 显式传入），
     上下文重置不丢失任务知识——全部事实在 MissionState 中持久保存。
     直接写 state.summary/state.context 与框架压缩实现使用相同的字段赋值。
+
+    接受 LazyAgent 句柄：未物化时没有上下文可重置，直接返回 True（下次物化
+    本来就从空上下文开始）；已物化时对真实 Agent 操作。标准模式传的是
+    LazyAgent，此前这里 getattr(state) 取不到而静默返回 False，调用方却照样
+    置 attack_context_reset=True——自愈名义上生效、实际没清。
     """
+    resolve = getattr(agent, "get_if_loaded", None)
+    if callable(resolve):
+        try:
+            inner = resolve()
+        except Exception:  # noqa: BLE001
+            return False
+        if inner is None:
+            return True
+        agent = inner
     try:
         state = getattr(agent, "state", None)
     except Exception:  # noqa: BLE001 - 只读型/特殊 Agent 不强制重置
