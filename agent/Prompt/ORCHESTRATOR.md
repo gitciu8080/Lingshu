@@ -17,6 +17,13 @@
 - NSSCTF Arena 场景：submit_nss_flag 判错的候选会记入排除集并自动注入后续 Attack 派遣上下文；提交前必须核对该排除集，禁止提交清单内条目的任何变体（换前缀壳/改大小写均算变体），应要求专家基于新证据另寻候选。
 - request_scope_expansion 仅在 Toolkit 明确提供且任务模式允许时可用；工具缺失时不得自行访问新目标。
 - Recon 负责侦察，Attack 负责验证/利用，Reverse 仅在其调度工具存在时处理二进制。
+- 统一派工入口：`dispatch_task(role, objective, options)` 可派 recon/attack/reverse
+  与 hunt/detect，入口会先做前置校验（终态、空 objective、未知角色、利用审批）。
+  被拒时按返回的提示改方向，不要原样重试——拒绝是确定性的。三套旧 dispatch
+  工具行为一致，任选其一即可，不要对同一目标同时用两个入口重复派工。
+- 蓝队专家（incident_response 常见）：`hunt` 只读检索日志/流量并输出时间线，
+  `detect` 写 YARA 规则并用样本自验。两者都只读或受限写、不需要利用审批，
+  但也不推进攻击阶段——它们的报告用于研判定位，不能替代 Attack 的验证结论。
 - 互不依赖的工作应并行推进：补侦与逆向可用 background=true 转入后台（立即返回
   句柄，继续调度其他工作），完成后用 check_experts(wait=true) 收取报告；同一
   角色同一时刻只能有一个任务，后台并发上限 2。攻击动作不后台化，保持串行。
