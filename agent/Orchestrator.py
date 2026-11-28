@@ -2286,6 +2286,55 @@ def create_orchestrator_agent(
     if mode in {"authorized_pentest", "hybrid_taskbook"}:
         tools.append(AllowedFunctionTool(request_scope_expansion, is_concurrency_safe=False))
 
+    async def dispatch_task(role: str, objective: str, options: dict | None = None) -> str:
+        """统一派工入口（M1）：按角色路由到既有执行体，入口统一过 governor。
+
+        Args:
+            role: recon / attack / reverse / hunt / detect
+            objective: 一句话聚焦目标，必须自包含
+            options: 角色专属参数——recon: route/hypothesis_id/background；
+                attack: target_info/service/cve/hypothesis_id；
+                reverse: binary_path（必填）/hypothesis_id/background
+        """
+        from agent import governor as _governor
+
+        key = str(role or "").strip().lower()
+        opts = dict(options or {})
+        available = ["recon", "attack", "reverse"] + sorted((extra_experts or {}).keys())
+        rejection = _governor.check_dispatch(
+            mission, key, objective, available_roles=available,
+        )
+        if rejection:
+            return rejection
+        if key == "recon":
+            return await dispatch_recon(
+                focus=str(objective),
+                hypothesis_id=str(opts.get("hypothesis_id") or ""),
+                route=str(opts.get("route") or "auto"),
+                background=bool(opts.get("background", False)),
+            )
+        if key == "attack":
+            return await dispatch_attack(
+                target_info=str(opts.get("target_info") or ""),
+                objective=str(objective),
+                service=str(opts.get("service") or ""),
+                cve=str(opts.get("cve") or ""),
+                hypothesis_id=str(opts.get("hypothesis_id") or ""),
+            )
+        if key == "reverse":
+            binary_path = str(opts.get("binary_path") or "").strip()
+            if not binary_path:
+                return "[拒绝派工] reverse 需要 options.binary_path 指定二进制路径。"
+            return await dispatch_reverse(
+                binary_path=binary_path,
+                objective=str(objective),
+                hypothesis_id=str(opts.get("hypothesis_id") or ""),
+                background=bool(opts.get("background", False)),
+            )
+        if extra_experts and key in extra_experts:
+            return await dispatch_expert(key, objective)
+        return f"未知角色 {key!r}。可派：{', '.join(available)}。"
+
     if extra_experts:
         async def dispatch_expert(role: str, objective: str) -> str:
             """派遣辅助专家（hunt/detect）执行只读聚焦任务。
@@ -2345,6 +2394,8 @@ def create_orchestrator_agent(
             return text[:6000] or f"（{key} 未返回报告，可重派或改派其他角色）"
 
         tools.append(AllowedFunctionTool(dispatch_expert, is_concurrency_safe=False))
+
+    tools.append(AllowedFunctionTool(dispatch_task, is_concurrency_safe=False))
 
     if mode == "incident_response":
         from Tools import Containment as _containment

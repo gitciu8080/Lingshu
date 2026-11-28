@@ -68,6 +68,24 @@ class AuxExpertDispatchTest(unittest.TestCase):
         self.assertIn("未启用", text)
         self.assertIn("hunt", text)
 
+    def test_unified_dispatch_task_registered_always(self) -> None:
+        """dispatch_task 是统一入口，不依赖 extra_experts 是否存在。"""
+        self.assertIn("dispatch_task", _tool_names(self._build()))
+
+    def test_reverse_without_binary_path_rejected(self) -> None:
+        agent = self._build()
+        tool = asyncio.run(agent.toolkit.get_tool("dispatch_task"))
+        result = asyncio.run(tool.call(role="reverse", objective="分析算法"))
+        text = "".join(getattr(block, "text", str(block)) for block in result.content)
+        self.assertIn("binary_path", text)
+
+    def test_unknown_role_through_unified_entry(self) -> None:
+        agent = self._build()
+        tool = asyncio.run(agent.toolkit.get_tool("dispatch_task"))
+        result = asyncio.run(tool.call(role="nope", objective="x"))
+        text = "".join(getattr(block, "text", str(block)) for block in result.content)
+        self.assertIn("未知角色", text)
+
     def test_empty_objective_rejected(self) -> None:
         agent = self._build(extra_experts={"hunt": self.stub})
         tool = asyncio.run(agent.toolkit.get_tool("dispatch_expert"))
