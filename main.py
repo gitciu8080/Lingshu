@@ -65,6 +65,7 @@ from agent.categorize import (  # 题型自动分类与 Recon 后二次分类
 )
 from agent.Orchestrator import create_orchestrator_agent  # 战术调度核心 Agent
 from agent.Captain import create_fast_captain_agent  # 快速模式指挥官（fast）
+from agent.Hunt import HUNT_EXPERT, create_hunt_agent
 from agent.Recon import (
     create_artifact_triage_agent,  # 文件/归档目标的侦察（triage）Agent
     create_network_recon_agent,  # 网络目标侦察 Agent
@@ -3599,6 +3600,25 @@ async def run_mission(
                     lambda bound=agent: bound,
                 )
 
+            # 蓝队检索专家：只读白名单 shell + 工作区工具，不写盘不出网。
+            # 与 attack/reverse 同用 LazyAgent，首次派遣才物化。
+            hunt = LazyAgent(
+                HUNT_EXPERT,
+                lambda: create_hunt_agent(
+                    _role_model("recon"),
+                    workdir=str(command_workdir),
+                    timeout=runtime.command_timeout,
+                    scope_registry=scope_registry,
+                    artifact_root=ws_root,
+                    offloader=workspace,
+                    context_config=_role_context("recon"),
+                    state=(
+                        build_role_agent_state(mission_id, "hunt")
+                        if use_v2_workspace else None
+                    ),
+                    workspace_root=str(ws_root) if ws_root else None,
+                ),
+            )
             main_agent = create_fast_captain_agent(
                 _role_model("orchestrator"),
                 experts={
@@ -3607,6 +3627,7 @@ async def run_mission(
                     "triage": _as_lazy(artifact_recon) or _as_lazy(recon),
                     "recon": _as_lazy(network_recon) or _as_lazy(recon),
                     "analysis": analysis,
+                    "hunt": hunt,
                 },
                 mission=mission,
                 store=store,
