@@ -2636,6 +2636,8 @@ async def run_mission(
         # 全局 WorkDir，仅用于打开旧会话。
         if use_v2_workspace:
             workspace = await ws_service.get(user_id, mission_id)
+            # 常驻容器挂载点 3/4：工作区句柄跨回合复用，不随回合重建。
+            mission_runtime.workspace = workspace
             await ws_service.pin(user_id, mission_id)
             ws_root = ws_service.workspace_dir(user_id, mission_id)
         else:
@@ -3638,9 +3640,13 @@ async def run_mission(
             ),
         )
 
-        # 常驻容器挂载点 2/4：蓝队专家。hunt/detect 在两种模式下共用，
-        # 物化后跨回合复用；attack/reserve 在各自构造处另行挂载。
-        mission_runtime.experts = {"hunt": hunt, "detect": detect}
+        # 常驻容器挂载点 2/4 + 4/4：四类专家一次性挂齐。attack/reserve 在
+        # 上方已构造，hunt/detect 紧随其后——这里统一登记，避免后面的赋值
+        # 覆盖掉先挂的项。
+        mission_runtime.experts = {
+            "attack": attack, "reserve": reserve,
+            "hunt": hunt, "detect": detect,
+        }
 
         # ── 9. 主调度 Agent ──
         # standard：Orchestrator（完整工作流的唯一调度者）。
