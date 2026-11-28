@@ -3837,6 +3837,24 @@ async def run_mission(
                 "\n\n## 操作员本轮新指令（优先执行，可覆盖旧计划中的优先级）\n"
                 f"{_turn_instruction}\n"
             )
+        # 迁移护栏：prepare 结束时校验 runtime 与局部变量是否仍指向同一批对象。
+        # 分叉说明某处赋了新对象，后续读写会落在不同实例上——记审计而非抛错，
+        # 让问题可见但不制造新的故障点。
+        from core.session_runner import verify_bindings as _verify_bindings
+
+        _drift = _verify_bindings(
+            mission_runtime,
+            mission=mission,
+            store=store,
+            scope_registry=scope_registry,
+            workspace=workspace,
+        )
+        if not all(_drift.values()):
+            mission.record(
+                "system", "runtime_binding_drift",
+                fields=[name for name, ok in _drift.items() if not ok],
+            )
+
         # P5 熔断重试预算：Orchestrator 输出残缺 <tool_call>/空回答时重新注入
         malformed_retry_budget = 2
         stalled_nudge_budget = 2
