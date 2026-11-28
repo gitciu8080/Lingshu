@@ -3324,9 +3324,9 @@ function ConsoleApp() {
           const res = (await api.send(item.sessionId, item.content)) as {
             status?: string;
           } | null;
-          if (res?.status === "qa_accepted") {
-            // 终态追问已被受理：重连该会话的事件流以实时接收问答回复
-            // （服务端对终态会话保留轻量上下文，SSE 可重新建立）。
+          if (res?.status === "qa_accepted" || res?.status === "turn_accepted") {
+            // 终态会话被重新投入运行（对话式续跑）或进入复盘问答：重连该会话的
+            // 事件流，实时接收新一轮的执行过程/回答。
             setQaTick((m) => ({
               ...m,
               [item.sessionId]: (m[item.sessionId] ?? 0) + 1,

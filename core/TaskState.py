@@ -593,6 +593,43 @@ class MissionState:
             evidence_ids=attempt.evidence_ids,
         )
 
+    def reopen(self, reason: str = "") -> bool:
+        """对话式续跑：把终态任务重新打开到工作阶段。
+
+        `_ALLOWED_TRANSITIONS` 故意不允许从终态回到工作阶段——正常流程绝不能把
+        已完成任务改判成运行中。对话式续跑是受控例外：只允许终态 → 工作阶段，
+        并且必须留下 `mission_reopened` 审计事件，报告与仪表板据此可见"重开过"。
+
+        Returns:
+            是否真的发生了重开（非终态返回 False）。
+        """
+        if self.phase not in {Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED}:
+            return False
+        previous = self.phase
+        target = (
+            Phase.IR_IDENTIFICATION
+            if self.mission_mode == "incident_response"
+            else Phase.ANALYSIS
+        )
+        self.phase = target
+        # 结果字段复位：任务重新打开后 success 尚无定论，flag 作为已获得成果保留。
+        self.success = None
+        self.summary = ""
+        self.record(
+            "system",
+            "mission_reopened",
+            previous=previous.value,
+            current=target.value,
+            reason=str(reason)[:300],
+        )
+        callback = getattr(self, "_phase_callback", None)
+        if callback is not None:
+            try:
+                callback(target)
+            except Exception:  # noqa: BLE001 - 事件回调失败不影响状态
+                pass
+        return True
+
     def add_evidence(
         self,
         source: str,

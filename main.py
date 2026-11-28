@@ -1764,6 +1764,7 @@ async def run_mission(
     slab_context: dict[str, Any] | None = None,
     authorization_source: str = "cli",
     resume: bool = False,
+    continuation: bool = False,
     user_id: int | None = None,
     authorized_target: str | None = None,
     model_name: str | None = None,
@@ -1908,6 +1909,15 @@ async def run_mission(
         existing = store.load()
         if existing is None:
             raise RuntimeError(f"无法恢复任务：状态文件不存在（{store.path}）")
+        if (
+            continuation
+            and existing.phase in (Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED)
+        ):
+            # 对话式续跑：操作员在终态会话里发了新消息，把任务重新打开再跑一轮。
+            # 只在这里允许终态 → 工作阶段（受控例外），并留 mission_reopened 审计。
+            previous_phase = existing.phase.value
+            if existing.reopen("操作员新消息续跑"):
+                print(f"[系统] 对话续跑：任务由 {previous_phase} 重开至 {existing.phase.value}")
         if existing.phase in (Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED):
             print(f"[系统] 任务已处于终态 {existing.phase.value}，不重复执行")
             return existing
@@ -3718,6 +3728,15 @@ async def run_mission(
                 "dispatch 时关联其 ID；遇到 Failed Path 按 resolution 执行 Retry/Fallback/停止路径。"
                 "结束时必须调用 complete_mission（渗透模式：完成漏洞验证、后渗透评估与证据固化后，按已验证结论判定 success，不以获取 Flag 为唯一判据）。"
                 f"{orch_context}"
+            )
+        # 对话式续跑：操作员本轮新指令必须出现在第一条指令里——否则模型只看得到
+        # 旧计划，会按原结论再收尾一次。steering 队列在正常流程中由主循环消费，
+        # 这里做"首轮前置消费"。
+        _turn_instruction = _next_steering_input()
+        if _turn_instruction:
+            orch_content += (
+                "\n\n## 操作员本轮新指令（优先执行，可覆盖旧计划中的优先级）\n"
+                f"{_turn_instruction}\n"
             )
         # P5 熔断重试预算：Orchestrator 输出残缺 <tool_call>/空回答时重新注入
         malformed_retry_budget = 2

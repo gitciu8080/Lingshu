@@ -793,6 +793,7 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
                            model_ver: str, provider: str, callback, initial_context: str | None = None,
                            thinking_intensity: str = "medium",
                            nss_context: dict | None = None, slab_context: dict | None = None, resume: bool = False,
+                           continuation: bool = False,
                            qwen_tool_call_mode: str | None = None,
                            authorized_target: str | None = None,
                            run_mode: str = "standard",
@@ -825,6 +826,7 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
             nss_context=nss_context,
             slab_context=slab_context,
             resume=resume,
+            continuation=continuation,
             user_id=ctx.user_id,
             authorized_target=authorized_target,
             run_mode=run_mode,
@@ -3060,6 +3062,80 @@ async def _start_post_mission_qa(
     return {"status": "qa_accepted"}
 
 
+async def _start_continuation_run(
+    session_id: str, content: str, current_user: dict,
+) -> dict:
+    """对话式续跑：终态会话收到新消息 → 重开任务并再跑一轮。
+
+    与复盘问答（`:func:_start_post_mission_qa`，只读、工具面清空）的区别是这里
+    **真的执行**：任务由 main.run_mission 的 continuation 分支重开终态，本轮指令
+    经 steering 队列前置进首条指令，然后走与 resume 完全相同的执行路径。会话因此
+    表现为「多轮任务」：每轮都以 complete_mission 收尾，但可以继续对话推进。
+    """
+    session = await _verify_session_owner(session_id, current_user["id"])
+    if session_id in _active_sessions:
+        raise HTTPException(status_code=409, detail="会话正在运行中")
+    summary = _workspace_summary(
+        get_workspace_service(), current_user["id"], session_id,
+    )
+    if (summary or {}).get("resume_status") == "uncertain":
+        raise HTTPException(
+            status_code=409,
+            detail="会话存在未确认的不确定动作，请先确认或放弃后重试",
+        )
+
+    target_info: dict[str, Any] = {}
+    raw_target_info = session.get("target_info")
+    if raw_target_info:
+        try:
+            parsed = json.loads(raw_target_info) if isinstance(raw_target_info, str) else raw_target_info
+            if isinstance(parsed, dict):
+                target_info = parsed
+        except (TypeError, ValueError, json.JSONDecodeError):
+            target_info = {}
+    target = session.get("target") or ""
+    authorized_target = str(target_info.get("authorized_target") or target or "")
+    attachment_target = str(target_info.get("attachment_target") or "").strip() or None
+    execution_target = _normalize_uploaded_target(attachment_target) if attachment_target else target
+    goal = session.get("goal") or ""
+
+    seq = await _write_session_message(session_id, "user", content, "user_message", "user")
+    ctx = SessionContext(
+        session_id=session_id, user_id=current_user["id"], input_queue=asyncio.Queue(),
+    )
+    # 本轮指令前置到 steering 队列：main.py 在构造首条指令时消费它。
+    ctx.steering_state = {"pending": content, "processed": False, "queue": [content]}
+    ctx.last_user_content = content
+    _active_sessions[session_id] = ctx
+    _publish_session_event(ctx, {
+        "type": "user_message", "session_id": session_id,
+        "content": content, "seq": seq,
+    })
+
+    callback = _make_session_callback(session_id, ctx)
+    callback(
+        "mission_resume", target=authorized_target, goal=goal,
+        attachment_target=attachment_target or "",
+    )
+    task = asyncio.create_task(
+        _run_and_cleanup(
+            session_id, ctx, execution_target, goal,
+            session.get("model") or "Min", session.get("provider") or "deepseek", callback,
+            resume=True, continuation=True,
+            thinking_intensity=str(session.get("thinking_intensity") or "medium"),
+            authorized_target=(authorized_target if attachment_target else None),
+            run_mode=str(target_info.get("run_mode") or "standard").strip().lower() or "standard",
+            mission_mode=str(target_info.get("mission_mode") or "").strip(),
+            auto_scope_expand=bool(target_info.get("auto_scope_expand", False)),
+            fast_summary=bool(target_info.get("fast_summary", True)),
+            token_soft_budget=int(target_info.get("token_soft_budget") or 0),
+        ),
+        name=f"continuation:{session_id}",
+    )
+    ctx.task = task
+    return {"status": "turn_accepted"}
+
+
 @app.post("/api/session/{session_id}/message")
 async def send_message(session_id: str, msg: ChatMessage, current_user: dict = Depends(get_current_user)):
     """向指定会话发送用户消息——支持审批决策、运行时追加指令（steering）与终态后追问。"""
@@ -3067,9 +3143,10 @@ async def send_message(session_id: str, msg: ChatMessage, current_user: dict = D
     ctx = _active_sessions.get(session_id)
     content = msg.content.strip()
     if ctx is None:
-        # 终态会话：进入复盘问答（QA）通道——只读追问，不复活任务。
+        # 终态会话：对话式续跑（重开任务再打一轮）。只读问答保留在
+        # _start_post_mission_qa，供显式复盘入口调用。
         if await _is_terminal_session(session_id):
-            return await _start_post_mission_qa(session_id, content, current_user)
+            return await _start_continuation_run(session_id, content, current_user)
         raise HTTPException(status_code=404, detail="会话不存在或已结束")
 
     # ── 审批决策 ──
