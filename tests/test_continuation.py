@@ -6,9 +6,14 @@
 from __future__ import annotations
 
 import inspect
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from core.TaskState import MissionState, Phase
+import core.auth as auth
+import core.session_store as session_store
+from core.TaskState import MissionState, MissionStore, Phase
 
 
 def _terminal_mission(**kwargs) -> MissionState:
@@ -66,6 +71,54 @@ class MissionReopenTest(unittest.TestCase):
         mission = _terminal_mission()
         with self.assertRaises(ValueError):
             mission.transition(Phase.ANALYSIS, "偷偷复活")
+
+
+class ReopenedProjectionTest(unittest.TestCase):
+    """对话续跑必须同时重开 DB 投影——否则列表显示已完成、停止按钮点了被拒。"""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.db_patch = patch.object(
+            auth, "DB_PATH", Path(self.temp.name) / "sessions.db",
+        )
+        self.db_patch.start()
+        conn = auth.get_db()
+        try:
+            conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL)")
+            conn.execute("INSERT INTO users (id, username) VALUES (1, 'tester')")
+            conn.commit()
+        finally:
+            conn.close()
+        session_store.init_sessions_db()
+        session_store.create_session(1, "10.0.0.5", session_id="sess-cont")
+
+    def tearDown(self) -> None:
+        self.db_patch.stop()
+        self.temp.cleanup()
+
+    def test_reopen_clears_terminal_projection(self) -> None:
+        session_store.update_session(
+            "sess-cont", status="completed", phase="completed", success=True,
+        )
+        self.assertTrue(session_store.mark_session_reopened("sess-cont"))
+
+        row = session_store.get_session("sess-cont")
+        self.assertEqual(row["status"], "active")
+        self.assertEqual(row["phase"], "analysis")
+        self.assertIsNone(row["success"])
+        # 非终态是取消接口的前置条件：终态会被直接拒绝"不能取消"
+        self.assertNotIn(row["phase"], {"completed", "failed", "cancelled"})
+
+    def test_incident_response_reopens_to_ir_track(self) -> None:
+        session_store.update_session(
+            "sess-cont", status="cancelled", phase="cancelled",
+        )
+        session_store.mark_session_reopened(
+            "sess-cont", phase="ir_identification",
+        )
+        self.assertEqual(
+            session_store.get_session("sess-cont")["phase"], "ir_identification",
+        )
 
 
 class ContinuationContractTest(unittest.TestCase):

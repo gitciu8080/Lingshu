@@ -3331,6 +3331,22 @@ function ConsoleApp() {
               ...m,
               [item.sessionId]: (m[item.sessionId] ?? 0) + 1,
             }));
+            if (res.status === "turn_accepted") {
+              // 续跑已受理：本地立即切成运行中。后端投影也已重开，但列表/详情
+              // 要等下一次刷新才回读——不先切的话，状态灯还是"已完成"、停止
+              // 按钮也不出现（用户会以为没启动）。
+              const resumedId = item.sessionId;
+              setSessions((items) =>
+                items.map((entry) =>
+                  entry.id === resumedId
+                    ? { ...entry, is_live: true, status: "active" }
+                    : entry,
+                ),
+              );
+              setDetail((value) => (
+                { ...value, is_live: true, status: "active" } as typeof value
+              ));
+            }
           }
           if (activeSessionRef.current === item.sessionId) {
             setEventStore((currentEvents) =>

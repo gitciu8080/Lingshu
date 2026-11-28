@@ -891,3 +891,35 @@ def vacuum() -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+@_retry_locked_write
+def mark_session_reopened(
+    session_id: str,
+    *,
+    phase: str = "analysis",
+    resume_status: str = "running",
+) -> bool:
+    """会话投影重开：把终态行改回运行中（对话式续跑的投影侧）。
+
+    刻意绕过 ``_merge_terminal_fields`` 的终结性守卫——那条守卫防的是"正常流程
+    把已完成任务改判成运行中"，而对话式续跑是受控例外：权威侧
+    ``MissionState.reopen`` 已经写了 ``mission_reopened`` 审计事件。
+
+    不刷新会导致两个可见故障：列表仍显示"已完成"，以及 ``cancel_session``
+    因 phase 是终态而直接拒绝停止。``updated_at`` 这里要刷新——用户确实又
+    活动了，与"进程重启收敛"场景不同。
+    """
+    conn = get_db()
+    try:
+        cursor = conn.execute(
+            """UPDATE sessions
+                  SET status = 'active', phase = ?, success = NULL,
+                      resume_status = ?, updated_at = ?
+                WHERE id = ?""",
+            (phase, resume_status, datetime.now().isoformat(), session_id),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0) > 0
+    finally:
+        conn.close()

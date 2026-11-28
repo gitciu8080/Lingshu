@@ -3117,6 +3117,21 @@ async def _start_continuation_run(
         "mission_resume", target=authorized_target, goal=goal,
         attachment_target=attachment_target or "",
     )
+    # 投影侧重开：status/phase 必须同步回运行中，否则列表仍显示"已完成"，
+    # 且 cancel_session 会因 phase 是终态而拒绝停止（停止按钮点了也白点）。
+    reopened_phase = (
+        "ir_identification"
+        if str(target_info.get("mission_mode") or "").strip() == "incident_response"
+        else "analysis"
+    )
+    try:
+        await asyncio.to_thread(
+            session_store.mark_session_reopened,
+            session_id,
+            phase=reopened_phase,
+        )
+    except Exception:  # noqa: BLE001 - 投影失败不阻断续跑，启动收敛会兜底
+        logger.exception("续跑投影重开失败: %s", session_id)
     task = asyncio.create_task(
         _run_and_cleanup(
             session_id, ctx, execution_target, goal,
