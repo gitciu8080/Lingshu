@@ -951,6 +951,20 @@ def create_orchestrator_agent(
                     attack_agent.name, [evidence.id],
                     category="ioc", confidence=0.75,
                 )
+                # 双轨范围：攻击者 IP 只登记为观测对象（供处置引用），
+                # 绝不并入授权出网集合——主动扫描攻击者基础设施仍被拦住。
+                if scope_registry is not None and ioc.get("type") == "ip":
+                    note = scope_registry.register_observer(
+                        ioc["value"],
+                        role="attacker-infra",
+                        evidence=f"IR IOC 抽取: {ioc['value']}",
+                        source=attack_agent.name,
+                    )
+                    if note.startswith("[登记]"):
+                        mission.record(
+                            "Orchestrator", "attacker_infra_registered",
+                            ip=ioc["value"], role="attacker-infra",
+                        )
             if iocs:
                 mission.record("Orchestrator", "iocs_extracted",
                                count=len(iocs[:10]))
@@ -2309,6 +2323,19 @@ def create_orchestrator_agent(
             """
             try:
                 plan = _containment.build_plan(kind, target)
+                # 封禁类动作只对"授权范围内"或"已登记的攻击者基础设施"生效，
+                # 防止模型拿任意公网 IP 去改本机防火墙。
+                if plan.kind in {"block_ip", "unblock_ip"} and not (
+                    scope_registry is not None
+                    and (
+                        scope_registry.is_ip_allowed(plan.target)
+                        or scope_registry.is_observer(plan.target)
+                    )
+                ):
+                    return (
+                        f"[处置被拒] {plan.target} 既不在授权范围内、也未登记为观测对象。"
+                        "IR 任务里攻击者 IP 会随 IOC 抽取自动登记；其他情况请先走范围审批。"
+                    )
                 result = await _containment.execute_plan(
                     plan,
                     approved=(

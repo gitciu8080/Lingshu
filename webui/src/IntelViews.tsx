@@ -635,7 +635,7 @@ export function ReportsView({ sessions, activeId, onSelect }: {
         <EmptyHint text="加载中…" />
       ) : (
         <>
-          {activeId ? (
+          {activeId && intel?.mission_mode === "incident_response" ? (
             <section className="report-card">
               <header>
                 处置通道 <span>{containmentApproved ? "已授权" : "未授权"}</span>

@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 # 始终放行的本机地址
@@ -22,6 +23,8 @@ class ScopeRegistry:
         self._ips: set[str] = set(_ALWAYS_ALLOWED)
         self._networks: set[ipaddress.IPv4Network] = set()
         self._hostnames: set[str] = set()
+        # 观测对象（攻击者基础设施）：登记供处置/被动分析，永不并入 _ips
+        self._observers: dict[str, dict[str, str]] = {}
         # 扩容记录: [{ip, evidence, approved_by, timestamp}]
         self.expansions: list[dict[str, str]] = []
 
@@ -113,8 +116,50 @@ class ScopeRegistry:
             "ips": sorted(self._ips - set(_ALWAYS_ALLOWED)),
             "networks": sorted(str(n) for n in self._networks),
             "hostnames": sorted(self._hostnames),
+            "observers": sorted(self._observers),
             "expansions": self.expansions,
         }
+
+    # ── 观测对象（攻击者基础设施）：登记但**不授予出网** ──────
+    # IR 双轨范围的第一轨：受害主机/授权目标可读可采（走上面的 _ips），
+    # 攻击者基础设施只登记，供被动分析与封禁处置引用；不并入 _ips，
+    # 所以主动扫描攻击者基础设施仍然会被出网校验拦住。
+
+    def register_observer(
+        self,
+        ip_str: str,
+        *,
+        role: str = "attacker-infra",
+        evidence: str = "",
+        source: str = "",
+    ) -> str:
+        """登记一个观测对象（攻击者 IP），登记本身不授予任何出网权限。"""
+        addr = ipaddress.ip_address(ip_str)
+        normalized = str(addr)
+        if normalized in _ALWAYS_ALLOWED:
+            return f"[跳过] {normalized} 为本机地址"
+        if normalized in self._observers:
+            self._observers[normalized]["last_seen"] = datetime.now().isoformat()
+            return f"[已存在] {normalized} 已是观测对象"
+        now = datetime.now().isoformat()
+        self._observers[normalized] = {
+            "role": str(role or "attacker-infra")[:40],
+            "evidence": str(evidence or "")[:300],
+            "source": str(source or "")[:80],
+            "first_seen": now,
+            "last_seen": now,
+        }
+        return f"[登记] {normalized} 已登记为观测对象（{role}，不授予出网）"
+
+    def is_observer(self, ip_str: str) -> bool:
+        """该地址是否已登记为观测对象（仅供处置与被动分析使用）。"""
+        try:
+            return str(ipaddress.ip_address(ip_str)) in self._observers
+        except ValueError:
+            return False
+
+    def observers(self) -> dict[str, dict[str, str]]:
+        return dict(self._observers)
 
     # ── 扩容（仅由 Orchestrator 经审核后调用）──────────────
 
