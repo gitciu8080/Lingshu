@@ -2078,8 +2078,10 @@ async def run_mission(
 
     # ── 常驻运行容器（M1）：此时 mission/store/scope 已就绪，先建壳 ──
     # 只做"持有引用"，不改下方任何控制流；workspace / models / experts /
-    # approval_broker 在各自创建处随后挂载（下一步接线），在那之前 runtime
-    # 只是这些对象的别名容器，读取方仍用原局部变量——行为完全等价。
+    # approval_broker 在各自创建处随后挂载（下一步接线）。
+    # 迁移进度：workspace 已全量改读 runtime；store 段自此行起销毁局部绑定
+    # （访问 runtime.store），mission 仍是局部变量（下一段解决——resume 分支
+    # 的 `mission = existing` 重新赋值正是它不能和 store 同批处理的原因）。
     from core.session_runner import MissionRuntime
 
     # 注意：本作用域已有 `runtime`（RuntimeConfig），此处必须用不同名字，
@@ -2095,6 +2097,9 @@ async def run_mission(
         target=str(target or ""),
         goal=str(goal or ""),
     )
+    # store 迁移护栏：销毁局部绑定后，任何漏改的 `store.` 读写都会立刻抛
+    # NameError，而不是静默读旧对象。
+    del store
 
     # ── v0.3.0：Workspace v2 标识 ──
     # CLI 模式（无 session_id）生成任务级 mission_id，保证 workspace 隔离；
@@ -2108,9 +2113,9 @@ async def run_mission(
     if use_v2_workspace:
         mission.workspace_id = ws_service.workspace_id(user_id, mission_id)
         # 安全检查点镜像写入工作区 mission/checkpoint.json（权威 JSON 的原子副本）
-        store.bind_checkpoint_path(ws_service.checkpoint_path(user_id, mission_id))
+        mission_runtime.store.bind_checkpoint_path(ws_service.checkpoint_path(user_id, mission_id))
     if not resume:
-        store.save(mission)
+        mission_runtime.store.save(mission)
 
     # ── 人工审批协调器（首次进入攻击阶段前的人工闸门） ──
     approval_broker = _ApprovalBroker(event_callback, input_queue)
@@ -2130,7 +2135,7 @@ async def run_mission(
                 "system", "exploitation_auto_approved_fast_mode",
                 reason="快速模式预置审批（CTF 沙箱场景）",
             )
-            store.save(mission)
+            mission_runtime.store.save(mission)
     elif run_mode == "fast":
         # 非 ctf 的 fast 任务保持未审批：需审批的动作（AntSword 写/执行等）
         # 会被拒，属 fail-safe。fast 没有审批请求工具，不提供自动放行。
@@ -2156,7 +2161,7 @@ async def run_mission(
             targets=list(taskbook_pending_targets),
             note="启动不阻塞；首次网络动作前经 ensure_scope_approved 惰性审批",
         )
-        store.save(mission)
+        mission_runtime.store.save(mission)
 
     async def ensure_scope_approved() -> bool:
         """惰性范围审批：首次真正需要访问未预授权的声明目标时才请求人工审批。
@@ -2183,7 +2188,7 @@ async def run_mission(
                 if not mission.scope_approval_decision:
                     mission.scope_approval_decision = "声明目标均已预授权"
                 mission.scope_approval_resolved_at = datetime.now().astimezone().isoformat()
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 if event_callback is not None:
                     event_callback(
                         "approval_resolved",
@@ -2197,7 +2202,7 @@ async def run_mission(
             return False
         if not mission.scope_approval_requested_at:
             mission.scope_approval_requested_at = datetime.now().astimezone().isoformat()
-            store.save(mission)
+            mission_runtime.store.save(mission)
         scope_result = await approval_broker.request(
             "任务书声明了网络执行目标，需要确认本轮允许访问的范围。",
             {
@@ -2223,9 +2228,9 @@ async def run_mission(
                 if declared_spec.host:
                     scope_registry.add_base_target(declared_spec.host)
             mission.authorized_scope = scope_registry.snapshot()
-            store.checkpoint(mission, "scope_approval_approved")
+            mission_runtime.store.checkpoint(mission, "scope_approval_approved")
         else:
-            store.save(mission)
+            mission_runtime.store.save(mission)
         return approved
 
     # ── P0：Brain 前能力预检 ──
@@ -2240,7 +2245,7 @@ async def run_mission(
             "message": "任务书网络范围未获批准；禁止启动网络 Recon/Attack，只能安全收尾或等待重新授权。",
         })
     mission.record("system", "capability_preflight", **capability_preflight)
-    store.save(mission)
+    mission_runtime.store.save(mission)
 
     def _push_target_info(extra: dict | None = None) -> None:
         """向 SSE 订阅者推送靶机信息快照。"""
@@ -2372,7 +2377,7 @@ async def run_mission(
                 failure_reason=str(evidence.get("error") or "工具参数校验失败"),
                 resolution="modify_parameters",
             )
-            store.save(mission)
+            mission_runtime.store.save(mission)
             if event_callback is not None:
                 event_callback(
                     "system_notice",
@@ -2414,7 +2419,7 @@ async def run_mission(
                         "system", "action_path_stopped", tool=tool_name,
                         signature=signature, hypothesis_id=hypothesis.id,
                     )
-                    store.save(mission)
+                    mission_runtime.store.save(mission)
                     _push_target_info()
                     return {
                         "decision": "blocked",
@@ -2460,7 +2465,7 @@ async def run_mission(
                                 supporting_evidence=[evidence.id],
                                 action_id=cached.id,
                             )
-                    store.save(mission)
+                    mission_runtime.store.save(mission)
                     _push_target_info()
                     return {
                         "decision": "cached",
@@ -2483,14 +2488,14 @@ async def run_mission(
                             "system", "stale_attempt_expired",
                             attempt_id=previous.id, tool=tool_name,
                         )
-                        store.save(mission)
+                        mission_runtime.store.save(mission)
                     else:
                         mission.record(
                             "system", "action_duplicate_blocked", tool=tool_name,
                             signature=signature, previous_action_id=previous.id,
                             reason="already_running",
                         )
-                        store.save(mission)
+                        mission_runtime.store.save(mission)
                         _push_target_info()
                         return {
                             "decision": "blocked",
@@ -2530,7 +2535,7 @@ async def run_mission(
                             failure_type=last_failure.failure_type,
                             resolution=resolution,
                         )
-                        store.save(mission)
+                        mission_runtime.store.save(mission)
                         _push_target_info()
                         return {
                             "decision": "blocked",
@@ -2550,7 +2555,7 @@ async def run_mission(
                 )
                 # running 动作和 testing 假设在工具真正开始前先持久化并推送，
                 # 页面才能实时显示“当前正在验证什么”。
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 _push_target_info()
                 return {"decision": "execute", "action_id": action.id}
 
@@ -2566,7 +2571,7 @@ async def run_mission(
                     action, status="interrupted", result=result,
                     result_valid=False,
                 )
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 _push_target_info()
                 return {}
             raised = bool(payload.get("raised") or payload.get("tool_error"))
@@ -2622,7 +2627,7 @@ async def run_mission(
                     failure_reason=reason or "工具未返回有效结果",
                     resolution=resolution or "fallback",
                 )
-            store.save(mission)
+            mission_runtime.store.save(mission)
             _push_target_info()
             return {}
 
@@ -2683,7 +2688,7 @@ async def run_mission(
                     configured_model=configured_model,
                     resolved_model=resolved_model,
                 )
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 if event_callback is not None:
                     event_callback(
                         "model_alias_resolved",
@@ -2752,7 +2757,7 @@ async def run_mission(
                         for role, binding in _bindings.items()
                     },
                 )
-                store.save(mission)
+                mission_runtime.store.save(mission)
 
         def _role_model(role: str):
             """角色绑定的模型实例；未绑定时回退共享主模型。
@@ -2838,7 +2843,7 @@ async def run_mission(
                     "system", "rag_skipped", consumer=consumer,
                     reason=request["reason"],
                 )
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 return ""
 
             cached = mission.knowledge_context
@@ -2863,7 +2868,7 @@ async def run_mission(
                         "system", "rag_context_injected", consumer=consumer,
                         cache_hit=True,
                     )
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 return context
 
             print(
@@ -2908,7 +2913,7 @@ async def run_mission(
                     )
                 else:
                     print("[RAG] 是否进入 Context=否，原因=过滤后无结果")
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 return context
             except Exception as exc:  # RAG 是可选参考层，失败不阻断主任务
                 mission.knowledge_context = {
@@ -2920,7 +2925,7 @@ async def run_mission(
                     "system", "rag_retrieval_failed", consumer=consumer,
                     reason=request["reason"], error=str(exc)[:500],
                 )
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 logger.warning("[RAG] 检索失败，已安全降级: %s", exc)
                 return ""
         # AgentWorld 等本地 Qwen 对扁平参数工具更可靠；标准模式用于验证
@@ -2930,9 +2935,9 @@ async def run_mission(
         )
         if run_mode != "fast":
             brain_tools = (
-                [create_add_plan_tool(mission, store, event_callback, default_origin="brain")]
+                [create_add_plan_tool(mission, mission_runtime.store, event_callback, default_origin="brain")]
                 if qwen_flat_plan_tools
-                else [create_submit_plan_tool(mission, store, event_callback)]
+                else [create_submit_plan_tool(mission, mission_runtime.store, event_callback)]
             )
             brain = create_brain_agent(
                 _role_model("brain"),
@@ -3063,7 +3068,7 @@ async def run_mission(
             else:
                 mission.transition(Phase.RECON, "快速模式跳过战略规划")
                 mission.transition(Phase.ANALYSIS, "快速模式直接进入执行")
-            store.save(mission)
+            mission_runtime.store.save(mission)
             _push_target_info()
         elif resume and mission.plan_items and mission.phase != Phase.PLANNING:
             # O7：断点续跑且权威 JSON 已有计划与进度——跳过 Brain 重规划。
@@ -3075,7 +3080,7 @@ async def run_mission(
                 "system", "brain_planning_skipped_on_resume",
                 plan_items=len(mission.plan_items), phase=mission.phase.value,
             )
-            store.save(mission)
+            mission_runtime.store.save(mission)
             expert_roster_token = bind_expert_roster()
             print(
                 f"[Brain] 续跑检测：已有 {len(mission.plan_items)} 项计划"
@@ -3125,7 +3130,7 @@ async def run_mission(
                         str(exc),
                         information_gain="none",
                     )
-                    store.checkpoint(mission, "bootstrap_recon_max_iters")
+                    mission_runtime.store.checkpoint(mission, "bootstrap_recon_max_iters")
                     mission.record(
                         "system",
                         "bootstrap_recon_max_iters_degraded",
@@ -3143,7 +3148,7 @@ async def run_mission(
                         "interrupted",
                         "首轮 Recon 被用户指令或停止请求中断",
                     )
-                    store.checkpoint(mission, "bootstrap_recon_interrupted")
+                    mission_runtime.store.checkpoint(mission, "bootstrap_recon_interrupted")
                     # cf6adcd1 复盘：操作员情报在 bootstrap 阶段到达时，此前无条件
                     # re-raise 会把任务整单取消——主循环尚未启动、无人消费该中断，
                     # api 层一律记"任务已被用户取消"。对齐 Brain 规划段的三态处理：
@@ -3164,7 +3169,7 @@ async def run_mission(
                         "行动指挥将在后续调度中直接使用。"
                     )
                     mission.record("system", "bootstrap_recon_steering_degraded")
-                    store.save(mission)
+                    mission_runtime.store.save(mission)
                     if event_callback is not None:
                         event_callback(
                             "message",
@@ -3198,7 +3203,7 @@ async def run_mission(
                         [evidence.id],
                         information_gain,
                     )
-                    store.checkpoint(mission, "bootstrap_recon_classified")
+                    mission_runtime.store.checkpoint(mission, "bootstrap_recon_classified")
                     print(
                         f"[系统] Recon 后分类: primary={category_decision.primary} "
                         f"accepted={reclassification.accepted}；{reclassification.reason}"
@@ -3226,7 +3231,7 @@ async def run_mission(
                     elif mission.mission_mode in {"authorized_pentest", "hybrid_taskbook"}:
                         mission.scope_approval_status = "pending"
                         mission.scope_approval_requested_at = datetime.now().astimezone().isoformat()
-                        store.save(mission)
+                        mission_runtime.store.save(mission)
                         dynamic_scope_result = await approval_broker.request(
                             "ArtifactTriage 在任务书/附件中发现网络目标，需要确认是否允许启动 NetworkRecon。",
                             {
@@ -3252,7 +3257,7 @@ async def run_mission(
                             if candidate_spec.host:
                                 scope_registry.add_base_target(candidate_spec.host)
                         mission.authorized_scope = scope_registry.snapshot()
-                        store.checkpoint(mission, "dynamic_network_scope_approved")
+                        mission_runtime.store.checkpoint(mission, "dynamic_network_scope_approved")
                         execution_target = discovered_targets[0]
                         network_recon = create_network_recon_agent(
                             _role_model("recon"), execution_target, command_workdir, runtime.command_timeout,
@@ -3276,7 +3281,7 @@ async def run_mission(
                         print(f"[系统] 已动态挂载 NetworkRecon，目标：{execution_target}")
                     else:
                         scope_denied = True
-                        store.save(mission)
+                        mission_runtime.store.save(mission)
                         print("[系统] 网络目标范围未获批准，NetworkRecon 保持禁用")
 
             # 首轮 Recon 后再判断知识缺口，保证 Query 使用最终分类与真实 Facts。
@@ -3371,7 +3376,7 @@ async def run_mission(
                         "brain_max_iters_after_plan_fallback",
                         provider=provider,
                     )
-                    store.save(mission)
+                    mission_runtime.store.save(mission)
                     break
                 except asyncio.CancelledError:
                     if steering.get("cancel_requested"):
@@ -3394,7 +3399,7 @@ async def run_mission(
             # 保存计划文本（无输出时回退到内置四阶段计划）
             mission.plan = plan_text or "使用内置四阶段计划"
             category_decision = _review_brain_category(mission, category_decision, mission.plan)
-            store.save(mission)
+            mission_runtime.store.save(mission)
             phase_experts, expert_section = build_expert_assignments(
                 category_decision.primary,
                 target_spec.kind,
@@ -3432,7 +3437,7 @@ async def run_mission(
                 mission.transition(Phase.RECON, "战略计划已制定")
                 if mission.findings:
                     mission.transition(Phase.ANALYSIS, "首轮 Recon 证据与二次分类已完成")
-            store.save(mission)  # 每步都持久化，保证崩溃可恢复
+            mission_runtime.store.save(mission)  # 每步都持久化，保证崩溃可恢复
             _push_target_info()   # 首次推送靶机信息
             print(f"[Brain] 作战计划\n{mission.plan}\n")
 
@@ -3468,7 +3473,7 @@ async def run_mission(
                 "system", "agent_capability_loaded",
                 role="attack", category=(mission.category_decision or {}).get("primary"),
             )
-            store.save(mission)
+            mission_runtime.store.save(mission)
             current_capability_context = _current_attack_capability_context()
             # Metasploit 按任务路由暴露：授权渗透/混合任务书模式，或
             # 目标/计划/事实中存在明确 CVE 编号（利用证据）时才开放。
@@ -3510,7 +3515,7 @@ async def run_mission(
                 enable_framework=framework_allowed,
                 command_workdir=command_workdir,
                 mission=mission,
-                store=store,
+                store=mission_runtime.store,
                 analysis_lock=analysis_lock,
             )
 
@@ -3552,7 +3557,7 @@ async def run_mission(
                 "system", "session_title_category_reclassified",
                 previous=previous, current=current, title=mission.title,
             )
-            store.save(mission)
+            mission_runtime.store.save(mission)
             if event_callback is not None:
                 event_callback("session_title", title=mission.title, agent="system")
                 event_callback(
@@ -3573,7 +3578,7 @@ async def run_mission(
                 "system", "agent_capability_loaded",
                 role="reserve", gdb=dynamic_debug_needed,
             )
-            store.save(mission)
+            mission_runtime.store.save(mission)
             return await create_reverse_agent(
                 _role_model("reserve"),
                 analysis,
@@ -3599,7 +3604,7 @@ async def run_mission(
                 enable_gdb=dynamic_debug_needed,
                 command_workdir=command_workdir,
                 mission=mission,
-                store=store,
+                store=mission_runtime.store,
                 analysis_lock=analysis_lock,
             )
 
@@ -3689,7 +3694,7 @@ async def run_mission(
                     "detect": detect,
                 },
                 mission=mission,
-                store=store,
+                store=mission_runtime.store,
                 event_callback=event_callback,
                 target=execution_target,
                 workdir=str(command_workdir),
@@ -3722,7 +3727,7 @@ async def run_mission(
                 attack_agent=attack,
                 reserve_agent=reserve,
                 mission=mission,
-                store=store,
+                store=mission_runtime.store,
                 event_callback=event_callback,
                 approval_callback=approval_broker.request,
                 scope_registry=scope_registry,
@@ -3782,7 +3787,7 @@ async def run_mission(
                 "system", "rag_context_injected",
                 consumer="Orchestrator", cache_hit=True,
             )
-            store.save(mission)
+            mission_runtime.store.save(mission)
         # ── Orchestrator 主循环（steering 由 dispatcher 层 + 此处兜底处理） ──
         mode_policy = {
             "ctf": "CTF 模式：题目附件/目标即固定授权范围，不得调用 request_scope_expansion，也不等待范围审批。",
@@ -3840,14 +3845,13 @@ async def run_mission(
             )
         # 迁移护栏：prepare 结束时校验 runtime 与局部变量是否仍指向同一批对象。
         # 分叉说明某处赋了新对象，后续读写会落在不同实例上——记审计而非抛错，
-        # 让问题可见但不制造新的故障点。workspace 已全量改读 runtime，无局部
-        # 变量可对（对 runtime 自比是同义反复），故只校验尚未迁移的字段。
+        # 让问题可见但不制造新的故障点。workspace/store 已全量改读 runtime，
+        # 无局部变量可对（对 runtime 自比是同义反复），故只校验尚未迁移的字段。
         from core.session_runner import verify_bindings as _verify_bindings
 
         _drift = _verify_bindings(
             mission_runtime,
             mission=mission,
-            store=store,
             scope_registry=scope_registry,
         )
         if not all(_drift.values()):
@@ -3927,7 +3931,7 @@ async def run_mission(
                     "system", "facts_cold_digest",
                     covered=covered, total=len(mission.facts),
                 )
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 print(
                     f"[系统] 冷事实摘要已更新：覆盖 {covered}/{len(mission.facts)} 条"
                 )
@@ -3937,7 +3941,7 @@ async def run_mission(
                 mission.record(
                     "system", "facts_digest_failed", error=str(exc)[:200],
                 )
-                store.save(mission)
+                mission_runtime.store.save(mission)
                 logger.warning("冷事实摘要失败（下轮重试）: %s", exc)
             finally:
                 _digest_state["inflight"] = False
@@ -4010,7 +4014,7 @@ async def run_mission(
                             "total_tokens": _total,
                             "changes": _changed,
                         })
-                        store.save(mission)
+                        mission_runtime.store.save(mission)
                         print(
                             f"[系统] ⚠ Token 软预算 {token_soft_budget} 已达上限"
                             f"（累计 {_total}），思考强度降档继续："
@@ -4096,7 +4100,7 @@ async def run_mission(
                         bg["ready"] = []
                         mission.record("system", "pending_reports_force_collected",
                                        count=len(ready))
-                        store.save(mission)
+                        mission_runtime.store.save(mission)
                         chunks = "\n\n".join(
                             f"===== [{item.get('role')}] {item.get('objective')} =====\n"
                             + str(item.get("report", ""))[:1400]
@@ -4131,7 +4135,7 @@ async def run_mission(
                         "orchestrator_stalled_nudge",
                         remaining_budget=stalled_nudge_budget,
                     )
-                    store.save(mission)
+                    mission_runtime.store.save(mission)
                     approved_hint = (
                         (
                             "利用已获批准（exploitation_approved=True），"
@@ -4190,7 +4194,7 @@ async def run_mission(
                         "orchestrator_final_continuation",
                         unresolved_plan_items=[u.split(":", 1)[0] for u in unresolved],
                     )
-                    store.save(mission)
+                    mission_runtime.store.save(mission)
                     orch_content = (
                         "[系统·终局续跑] 这是你最后一批推理轮次（nudge 预算已耗尽）。"
                         "当前任务状态摘要：\n"
@@ -4218,7 +4222,7 @@ async def run_mission(
                         "orchestrator_max_iters_continuation",
                         error=str(exc),
                     )
-                    store.save(mission)
+                    mission_runtime.store.save(mission)
                     cap_next_reply = True
                     orch_content = (
                         f"[系统] 你已达到最大推理迭代次数（{exc}），本轮补发最后一批"
@@ -4267,7 +4271,7 @@ async def run_mission(
                                         ),
                                         agent="system",
                                     )
-                                store.save(mission)
+                                mission_runtime.store.save(mission)
                                 print(
                                     f"[系统] 已收割 {len(collected)} 份后台专家报告"
                                     "（指挥官超迭代死亡，成果保留进会话记录）"
@@ -4276,7 +4280,7 @@ async def run_mission(
                         f"Orchestrator 在 {mission.phase.value} 阶段达到最大迭代次数，"
                         f"未能完成任务。原因：{exc}"
                     )
-                    store.save(mission)
+                    mission_runtime.store.save(mission)
                     push_plan_update(mission, event_callback)
                 print(f"[系统] Orchestrator 超迭代，任务已收敛为失败：{exc}")
                 final_result = None
@@ -4326,17 +4330,17 @@ async def run_mission(
                 "orchestrator_stopped_without_terminal_state",
                 unresolved_plan_items=pending_items,
             )
-            store.save(mission)
+            mission_runtime.store.save(mission)
             mission.finalize_as_failed(
                 f"Orchestrator 在 {mission.phase.value} 阶段停止且未调用 "
                 "complete_mission（含终局续跑轮），系统已强制收敛为失败；"
                 "可结合审计链与工具产物恢复现场。"
             )
-            store.save(mission)
+            mission_runtime.store.save(mission)
             push_plan_update(mission, event_callback)
             mission.title = build_final_mission_title(mission)
             mission.record("system", "session_title_finalized", title=mission.title)
-            store.save(mission)
+            mission_runtime.store.save(mission)
             if event_callback is not None:
                 event_callback("session_title", title=mission.title, agent="system")
             print(
@@ -4346,7 +4350,7 @@ async def run_mission(
         else:
             mission.title = build_final_mission_title(mission)
             mission.record("system", "session_title_finalized", title=mission.title)
-            store.save(mission)
+            mission_runtime.store.save(mission)
             if event_callback is not None:
                 event_callback("session_title", title=mission.title, agent="system")
             print(f"[系统] 任务结束: success={mission.success}, flag={mission.flag or '未发现'}")
@@ -4376,7 +4380,7 @@ async def run_mission(
             report_key=mission.session_id or mission_id,
             offloader=mission_runtime.workspace,
             agent_tasks=active_agent_tasks,
-            store=store,
+            store=mission_runtime.store,
             user_id=user_id,
             fast_summary=bool(fast_summary or run_mode != "fast"),
         )
@@ -4396,7 +4400,7 @@ async def run_mission(
                 item["status"] = "failed"
             elif item.get("status") == "pending":
                 item["status"] = "skipped"
-        store.save(mission)
+        mission_runtime.store.save(mission)
         push_plan_update(mission, event_callback)
         # 失败也必须先出 summary 报告，之后才向外部报失败（task_error / 返回）。
         # 注意：mission.summary 先置为 str(exc)；若报告成功生成会被报告正文覆盖，
@@ -4413,7 +4417,7 @@ async def run_mission(
             report_key=mission.session_id or mission_id,
             offloader=mission_runtime.workspace,
             agent_tasks=active_agent_tasks,
-            store=store,
+            store=mission_runtime.store,
             user_id=user_id,
             fast_summary=bool(fast_summary or run_mode != "fast"),
         )
@@ -4437,7 +4441,7 @@ async def run_mission(
                 report_key=mission.session_id or mission_id,
                 offloader=mission_runtime.workspace,
                 agent_tasks=active_agent_tasks,
-                store=store,
+                store=mission_runtime.store,
                 user_id=user_id,
                 fast_summary=bool(fast_summary or run_mode != "fast"),
             )
