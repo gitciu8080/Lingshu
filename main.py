@@ -2352,6 +2352,10 @@ async def run_mission(
     process_tracker, process_tracker_token = bind_process_tracker()
     active_agent_tasks = agent_tasks if agent_tasks is not None else set()
     agent_tasks_token = bind_agent_tasks(active_agent_tasks)
+    # 常驻容器挂载点（任务注册表）：必须在最终集合确定后挂载——构造 runtime
+    # 时它还可能是 None，挂默认空集会让 SessionRunner.busy() 永远为 False，
+    # 空闲回收就会在有后台任务时误判。此处覆盖为同一个 set 对象。
+    mission_runtime.agent_tasks = active_agent_tasks
     expert_roster_token = None
     tool_json_token = None
     action_lifecycle_token = None

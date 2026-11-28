@@ -100,16 +100,143 @@ class MissionRuntime:
         }
 
 
-# ── 接线约定（下一步实现 SessionRunner 时遵守）──────────────────
+# ── 会话回合状态机 ──────────────────────────────
+#
+# MissionRuntime 回答"跨回合活下来什么"，SessionRunner 回答"回合之间是什么
+# 状态、什么时候该回收"。它不执行任务、不碰 DB：api 层问它要不要回收，它只
+# 给出判据与回收计划——真正的快照、释放、投影仍由接线方执行（见下方约定）。
+
+IDLE = "idle"
+ACTIVE = "active"
+CLOSED = "closed"
+
+END_POLICY_AUTO = "auto"      # 任务终态即会话终态（当前对外行为）
+END_POLICY_MANUAL = "manual"  # 任务终态后会话保持 idle，等下一条消息或显式结束
+
+
+class RunnerBusyError(RuntimeError):
+    """有在跑的任务或挂起的审批时试图回收/结束回合。"""
+
+
+@dataclass
+class SessionRunner:
+    """一次会话的回合生命周期。
+
+    Attributes:
+        runtime: 常驻状态容器；runner 只是它的状态机外壳。
+        end_policy: auto = 任务终态映射为会话终态（现状）；manual = 会话
+            不随任务终态关闭，投影为 idle 并可继续对话。
+        idle_ttl_seconds: 空闲多久后建议回收（先快照再释放）。
+        status: idle / active / closed。
+        closed_at: 回收时刻（单调时钟，观测用）。
+    """
+
+    runtime: MissionRuntime
+    end_policy: str = END_POLICY_AUTO
+    idle_ttl_seconds: float = DEFAULT_IDLE_TTL_SECONDS
+    status: str = IDLE
+    closed_at: float | None = None
+
+    # ── 回合边界 ──────────────────────────────
+
+    def begin_turn(self) -> int:
+        """标记一回合开始，返回这是第几回合（从 1 起）。
+
+        Raises:
+            RuntimeError: 已回收（需按快照重建）或上回合尚未结束。
+        """
+        if self.status == CLOSED:
+            raise RuntimeError("会话已回收，新消息须按快照重建 runtime 后再开回合")
+        if self.status == ACTIVE:
+            raise RuntimeError("上一回合尚未结束，禁止并发开回合")
+        self.runtime.touch()
+        self.status = ACTIVE
+        return self.runtime.turns
+
+    def end_turn(self, now: float | None = None) -> str:
+        """标记回合结束；空闲计时从回合结束时刻起算。
+
+        Returns:
+            回合结束后的状态（idle）。
+        """
+        if self.status != ACTIVE:
+            raise RuntimeError(f"当前状态 {self.status} 没有可结束的回合")
+        self.runtime.last_turn_at = time.monotonic() if now is None else float(now)
+        self.status = IDLE
+        return self.status
+
+    # ── 回收判据 ──────────────────────────────
+
+    def busy(self) -> bool:
+        """有在跑的子 Agent 任务或挂起的审批时不可回收。"""
+        return bool(self.runtime.agent_tasks) or bool(
+            getattr(self.runtime.approval_broker, "waiting", False),
+        )
+
+    def should_recycle(self, now: float | None = None) -> bool:
+        """idle 且无在跑任务且超过 TTL 才建议回收。"""
+        if self.status != IDLE or self.busy():
+            return False
+        return self.runtime.should_recycle(self.idle_ttl_seconds, now)
+
+    def recycle(self, now: float | None = None) -> dict[str, Any]:
+        """按当前判据回收，返回给接线方的回收计划。
+
+        真正的落盘（agent_state 快照）与释放由调用方执行；这里只推进状态，
+        保证"回收"这个动作不会在 active/忙时发生。
+
+        Raises:
+            RunnerBusyError: 状态不是 idle，或仍有任务/审批未收。
+        """
+        clock = time.monotonic() if now is None else float(now)
+        if self.status != IDLE:
+            raise RunnerBusyError(f"状态 {self.status} 不可回收")
+        if self.busy():
+            raise RunnerBusyError("仍有在跑任务或挂起审批，回收会丢上下文")
+        idle = self.runtime.idle_seconds(clock)
+        self.status = CLOSED
+        self.closed_at = clock
+        return {
+            "reason": "idle_ttl",
+            "idle_seconds": round(idle, 1),
+            # 快照由 api 层按调度者角色落盘（orchestrator/captain）；
+            # 释放顺序固定为 workspace 最后（MCP/进程句柄在 finally 收）。
+            "snapshot_roles": [
+                "captain" if self.runtime.run_mode == "fast" else "orchestrator",
+            ],
+            "release": ["agent_tasks", "experts", "models", "workspace"],
+        }
+
+    # ── 投影与观测 ────────────────────────────
+
+    def projection_status(self) -> str:
+        """DB/UI 状态：只有 active 与 idle 两态（closed 对外仍显示 idle）。"""
+        return ACTIVE if self.status == ACTIVE else IDLE
+
+    def mission_terminal_ends_session(self) -> bool:
+        """任务到达终态时，本次会话是否随之结束（auto 策略）。"""
+        return self.end_policy == END_POLICY_AUTO
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            **self.runtime.summary(),
+            "status": self.status,
+            "end_policy": self.end_policy,
+            "busy": self.busy(),
+        }
+
+
+# ── 接线约定（下一步把 SessionRunner 接进 api/main 时遵守）──────────
 #
 # 1. prepare 阶段：把 run_mission 里创建的 mission/store/workspace/models/
 #    experts/approval_broker/scope_registry 存进 MissionRuntime，后续代码改读
 #    runtime.*；此步只搬赋值，不改控制流，用现有用例守行为等价。
-# 2. serve 阶段：每回合开始 touch()；结束把 event_callback 重绑到当前订阅，
-#    不要长期持有旧的闭包（否则 SSE 重连后事件会丢）。
+# 2. serve 阶段：每回合 begin_turn()；结束 end_turn()，并把 event_callback
+#    重绑到当前订阅，不要长期持有旧的闭包（否则 SSE 重连后事件会丢）。
 # 3. idle 判据：回合之间无在跑任务且队列为空 → DB status=idle；TTL 到期前
 #    先落 agent_state 快照再释放 runtime，新消息按快照重建（复用
-#    run_mission(restored_agent_state=...)）。
+#    run_mission(restored_agent_state=...)）。idle 是新增 DB 状态值，接线时
+#    必须同步 core/retention.py 与 reconcile：idle 不是终态，工作区不得清理。
 # 4. 回收只依赖单调时钟；`should_recycle` 是唯一判据，不要在别处另算。
 
 
