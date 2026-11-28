@@ -272,6 +272,7 @@ def create_orchestrator_agent(
     brain_agent: Agent | None = None,
     verification_runner: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
     qa_readonly: bool = False,
+    extra_experts: dict[str, Any] | None = None,
     workspace_root: str | None = None,
     tier_scale: float = 1.0,
 ) -> Agent:
@@ -2284,6 +2285,61 @@ def create_orchestrator_agent(
     )
     if mode in {"authorized_pentest", "hybrid_taskbook"}:
         tools.append(AllowedFunctionTool(request_scope_expansion, is_concurrency_safe=False))
+
+    if extra_experts:
+        async def dispatch_expert(role: str, objective: str) -> str:
+            """派遣辅助专家（hunt/detect）执行只读聚焦任务。
+
+            Args:
+                role: hunt（日志/流量检索、输出时间线）或 detect（写 YARA 规则并自验）
+                objective: 一句话聚焦目标，必须自包含（专家看不到调度者对话）
+            """
+            key = str(role or "").strip().lower()
+            expert = extra_experts.get(key)
+            if expert is None:
+                return (
+                    f"未启用 {key!r} 专家。当前可用：{', '.join(sorted(extra_experts))}。"
+                    "侦察/攻击/逆向请用各自的 dispatch 工具。"
+                )
+            if not str(objective or "").strip():
+                return "objective 不能为空：请给出一句自包含的聚焦任务描述。"
+            facts_before = len(mission.facts)
+            try:
+                report = await run_expert_reply_with_continuation(
+                    expert,
+                    UserMsg(name=ORCHESTRATOR_EXPERT, content=(
+                        f"本轮任务：{str(objective)[:2000]}\n"
+                        "完成后立即输出最终报告（结论/证据/时间线/建议），禁止继续调用工具。"
+                    )),
+                    prefix=f"[{key}] ",
+                    on_event=event_callback,
+                    label=key,
+                )
+            except Exception as exc:  # noqa: BLE001 - 专家失败返回给调度者决策
+                mission.record(
+                    "Orchestrator", "expert_failed", role=key, error=str(exc)[:300],
+                )
+                store.save(mission)
+                return f"专家执行失败：{exc}。请调整目标重派或换角色。"
+            text = str(report or "").strip()
+            evidence = mission.add_evidence(
+                key,
+                f"{key}_report",
+                text or "（空报告）",
+                category=str((mission.category_decision or {}).get("primary") or ""),
+                confidence=0.8,
+            )
+            if text:
+                mission.add_finding(key, text)
+            mission.record(
+                "Orchestrator", "aux_expert_completed", role=key,
+                evidence_id=evidence.id,
+                facts_added=len(mission.facts) - facts_before,
+            )
+            store.checkpoint(mission, f"{key}_report_received")
+            return text[:6000] or f"（{key} 未返回报告，可重派或改派其他角色）"
+
+        tools.append(AllowedFunctionTool(dispatch_expert, is_concurrency_safe=False))
 
     if mode == "incident_response":
         from Tools import Containment as _containment

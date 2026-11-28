@@ -3578,6 +3578,43 @@ async def run_mission(
             lambda: create_scope_auditor_agent(model),
         )
 
+        # 蓝队专家（标准/快速共用）：hunt 只读检索，detect 写规则 + YARA 自验。
+        # 放在分支之前构造，两种模式都能派到；具体是否挂工具由各自调度器决定。
+        hunt = LazyAgent(
+            HUNT_EXPERT,
+            lambda: create_hunt_agent(
+                _role_model("recon"),
+                workdir=str(command_workdir),
+                timeout=runtime.command_timeout,
+                scope_registry=scope_registry,
+                artifact_root=ws_root,
+                offloader=workspace,
+                context_config=_role_context("recon"),
+                state=(
+                    build_role_agent_state(mission_id, "hunt")
+                    if use_v2_workspace else None
+                ),
+                workspace_root=str(ws_root) if ws_root else None,
+            ),
+        )
+        detect = LazyAgent(
+            DETECT_EXPERT,
+            lambda: create_detect_agent(
+                _role_model("recon"),
+                workdir=str(command_workdir),
+                timeout=runtime.command_timeout,
+                scope_registry=scope_registry,
+                artifact_root=ws_root,
+                offloader=workspace,
+                context_config=_role_context("recon"),
+                state=(
+                    build_role_agent_state(mission_id, "detect")
+                    if use_v2_workspace else None
+                ),
+                workspace_root=str(ws_root) if ws_root else None,
+            ),
+        )
+
         # ── 9. 主调度 Agent ──
         # standard：Orchestrator（完整工作流的唯一调度者）。
         # fast：快速模式指挥官（Captain）——单 Agent 持 spawn_expert 派工 +
@@ -3601,43 +3638,6 @@ async def run_mission(
                     lambda bound=agent: bound,
                 )
 
-            # 蓝队检索专家：只读白名单 shell + 工作区工具，不写盘不出网。
-            # 与 attack/reverse 同用 LazyAgent，首次派遣才物化。
-            hunt = LazyAgent(
-                HUNT_EXPERT,
-                lambda: create_hunt_agent(
-                    _role_model("recon"),
-                    workdir=str(command_workdir),
-                    timeout=runtime.command_timeout,
-                    scope_registry=scope_registry,
-                    artifact_root=ws_root,
-                    offloader=workspace,
-                    context_config=_role_context("recon"),
-                    state=(
-                        build_role_agent_state(mission_id, "hunt")
-                        if use_v2_workspace else None
-                    ),
-                    workspace_root=str(ws_root) if ws_root else None,
-                ),
-            )
-            # 检测工程师：写规则（锁在 rules/）+ YARA 自验，其余只读。
-            detect = LazyAgent(
-                DETECT_EXPERT,
-                lambda: create_detect_agent(
-                    _role_model("recon"),
-                    workdir=str(command_workdir),
-                    timeout=runtime.command_timeout,
-                    scope_registry=scope_registry,
-                    artifact_root=ws_root,
-                    offloader=workspace,
-                    context_config=_role_context("recon"),
-                    state=(
-                        build_role_agent_state(mission_id, "detect")
-                        if use_v2_workspace else None
-                    ),
-                    workspace_root=str(ws_root) if ws_root else None,
-                ),
-            )
             main_agent = create_fast_captain_agent(
                 _role_model("orchestrator"),
                 experts={
@@ -3707,6 +3707,8 @@ async def run_mission(
                 artifact_recon_agent=artifact_recon,
                 category_change_callback=_on_category_changed,
                 brain_agent=brain,
+                # 蓝队辅助专家：标准模式经 dispatch_expert(role=hunt|detect) 派工
+                extra_experts={"hunt": hunt, "detect": detect},
                 verification_runner=(
                     lambda command: run_verification_command(
                         command, mission.target, registry=scope_registry, timeout=45)
