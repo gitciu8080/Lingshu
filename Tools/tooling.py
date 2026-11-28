@@ -913,16 +913,36 @@ _NETWORK_TOOL_NAMES = frozenset({
     "feroxbuster", "curl", "wget", "whatweb", "nikto", "gobuster", "dirb",
     "ffuf", "wfuzz", "wpscan", "joomscan", "sqlmap", "commix", "hydra",
     "medusa", "netexec", "crackmapexec", "evil-winrm", "certipy",
-    "certipy-ad", "bloodhound-python", "responder", "tcpdump", "tshark",
+    "certipy-ad", "bloodhound-python", "responder",
     "bettercap", "aircrack-ng", "nc", "netcat", "ssh", "scp", "socat",
     "msfconsole",
 })
+# 抓包/解析工具（tcpdump / tshark）刻意不在上表：它们只被动读流量或读 PCAP，
+# 不向目标发包。把它们当"出网工具"会要求命令里出现授权目标，BPF 过滤器里的
+# 攻击源 IP 就会被范围校验拦下——IR 最核心的取证动作直接做不了。
+# 命令位（行首、分隔符后、sudo/env 之后）——`grep reboot /var/log/syslog`
+# 是日志检索，`reboot` 才是重启，按词边界一律拦会把合法取证挡死。
+_CMD_POSITION = r"(?:^|[;&|]\s*|(?:sudo|doas|env)\s+(?:-\S+\s+)*)"
+
 _DENIED = [
     re.compile(r"\brm\s+-[^\n]*r[^\n]*f\s+/(?:\s|$)"),
-    re.compile(r"\b(?:reboot|shutdown|poweroff|halt)\b", re.IGNORECASE),
+    re.compile(
+        rf"{_CMD_POSITION}(?:reboot|shutdown|poweroff|halt)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\bmkfs(?:\.|\s)", re.IGNORECASE),
     re.compile(r"\bdd\s+[^\n]*\bof=/dev/", re.IGNORECASE),
     re.compile(r":\(\)\s*\{\s*:\|:&\s*;\s*\}\s*;\s*:"),
+    # IR 场景最容易误伤的三个动作：清空防火墙、停关键服务、无差别杀进程。
+    # 真正的处置要走独立的处置通道（带确认与回滚），不能在 scoped_shell 里做。
+    re.compile(r"\biptables\s+-(?:F|X)\b", re.IGNORECASE),
+    re.compile(
+        rf"{_CMD_POSITION}systemctl\s+(?:stop|disable|mask|reboot|poweroff|halt|shutdown)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bpkill\b", re.IGNORECASE),
+    re.compile(rf"{_CMD_POSITION}kill\s+(?:-9|-KILL|-SIGKILL)\b", re.IGNORECASE),
+    re.compile(r"\bshred\b", re.IGNORECASE),
 ]
 
 
@@ -1082,11 +1102,15 @@ def _validate_scoped_command(
         raise PermissionError("命令命中本机破坏性操作拦截规则")
 
     target_ip, target_id = _parse_target(target)
+    uses_network_tool = _command_invokes_network_tool(command)
 
-    # ── IP 白名单检查 ──
-    # 优先使用 ScopeRegistry（语义级，支持动态扩容），
-    # 无 registry 时回退到旧的静态 allowed_ips 集合（向后兼容）。
-    if registry is not None:
+    # ── IP 白名单检查（仅对网络工具生效）──
+    # 本地分析命令里的 IP 是**数据**：日志行、PCAP 内容、哈希旁边的地址。
+    # 此前对整条命令做 IPv4 白名单，于是 `grep 45.33.32.156 /var/log/auth.log`、
+    # `tcpdump -r case.pcap host 45.33.32.156` 这些蓝队核心动作被直接拒绝——
+    # 机制卡住了合法分析，却拦不住真正的破坏（破坏性动作由 _DENIED 负责）。
+    # 出网能力仍受控：网络工具既要做目标存在性检查，也要过 IP 白名单。
+    if uses_network_tool and registry is not None:
         foreign_ips: set[str] = set()
         for candidate in _IPV4_RE.findall(command):
             try:
@@ -1104,7 +1128,7 @@ def _validate_scoped_command(
                 f"命令包含授权范围外 IP: {', '.join(sorted(foreign_ips))}。"
                 f"如需探测内网主机，请先由 Orchestrator 调用 request_scope_expansion 审核授权。"
             )
-    else:
+    elif uses_network_tool:
         allowed_ips = {"127.0.0.1", "0.0.0.0"}
         if target_ip:
             allowed_ips.add(target_ip)
@@ -1120,7 +1144,7 @@ def _validate_scoped_command(
             raise PermissionError(f"命令包含授权范围外 IP: {', '.join(sorted(foreign_ips))}")
 
     # ── 网络工具目标检查 ──
-    if _command_invokes_network_tool(command):
+    if uses_network_tool:
         if target_id in command or target in command:
             return
         if registry is not None and registry.is_any_target_in_command(command):
