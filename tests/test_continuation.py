@@ -135,6 +135,20 @@ class ContinuationContractTest(unittest.TestCase):
         params = inspect.signature(api._run_and_cleanup).parameters
         self.assertIn("continuation", params)
 
+    def test_continuation_accepts_restored_agent_state(self) -> None:
+        """续跑必须能把收尾保存的对话快照传进执行路径（任务记忆 + 对话记忆）。"""
+        import api
+        import main
+
+        self.assertIn(
+            "restored_agent_state",
+            inspect.signature(main.run_mission).parameters,
+        )
+        self.assertIn(
+            "restored_agent_state",
+            inspect.signature(api._run_and_cleanup).parameters,
+        )
+
     def test_continuation_route_exists(self) -> None:
         import api
 

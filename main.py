@@ -1773,6 +1773,7 @@ async def run_mission(
     authorization_source: str = "cli",
     resume: bool = False,
     continuation: bool = False,
+    restored_agent_state: Any | None = None,
     user_id: int | None = None,
     authorized_target: str | None = None,
     model_name: str | None = None,
@@ -3620,8 +3621,11 @@ async def run_mission(
                 offloader=workspace,
                 context_config=_role_context("orchestrator"),
                 state=(
-                    build_role_agent_state(mission_id, "orchestrator")
-                    if use_v2_workspace else None
+                    restored_agent_state
+                    or (
+                        build_role_agent_state(mission_id, "orchestrator")
+                        if use_v2_workspace else None
+                    )
                 ),
                 artifact_root=ws_root,
                 # analysis 是单实例共享专家：Attack/Reserve 内部调用会拿这把锁，
@@ -3651,7 +3655,13 @@ async def run_mission(
                 max_iters=20 if complexity == "simple" else 30,
                 offloader=workspace,
                 context_config=_role_context("orchestrator"),
-                state=build_role_agent_state(mission_id, "orchestrator") if use_v2_workspace else None,
+                state=(
+                    restored_agent_state
+                    or (
+                        build_role_agent_state(mission_id, "orchestrator")
+                        if use_v2_workspace else None
+                    )
+                ),
                 network_recon_agent=network_recon,
                 artifact_recon_agent=artifact_recon,
                 category_change_callback=_on_category_changed,

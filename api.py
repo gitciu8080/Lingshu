@@ -794,6 +794,7 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
                            thinking_intensity: str = "medium",
                            nss_context: dict | None = None, slab_context: dict | None = None, resume: bool = False,
                            continuation: bool = False,
+                           restored_agent_state: Any | None = None,
                            qwen_tool_call_mode: str | None = None,
                            authorized_target: str | None = None,
                            run_mode: str = "standard",
@@ -827,6 +828,7 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
             slab_context=slab_context,
             resume=resume,
             continuation=continuation,
+            restored_agent_state=restored_agent_state,
             user_id=ctx.user_id,
             authorized_target=authorized_target,
             run_mode=run_mode,
@@ -3132,14 +3134,32 @@ async def _start_continuation_run(
         )
     except Exception:  # noqa: BLE001 - 投影失败不阻断续跑，启动收敛会兜底
         logger.exception("续跑投影重开失败: %s", session_id)
+
+    run_mode = str(target_info.get("run_mode") or "standard").strip().lower() or "standard"
+    # 对话记忆：收尾时 run_mission 把主调度智能体的 AgentState 序列化在
+    # mission/agent_state-{role}.json。续跑若能恢复它，模型既记得任务事实、
+    # 也记得刚才聊过什么；恢复失败只退化为「任务记忆」，不影响执行。
+    restored_agent_state = None
+    role_key = "captain" if run_mode == "fast" else "orchestrator"
+    try:
+        state_path = get_workspace_service().mission_dir(
+            current_user["id"], session_id,
+        ) / f"agent_state-{role_key}.json"
+        if state_path.is_file():
+            raw_state = await asyncio.to_thread(state_path.read_text, encoding="utf-8")
+            restored_agent_state = AgentState.model_validate_json(raw_state)
+    except Exception:  # noqa: BLE001
+        logger.warning("续跑对话快照恢复失败，退化为仅任务记忆: %s", session_id)
+
     task = asyncio.create_task(
         _run_and_cleanup(
             session_id, ctx, execution_target, goal,
             session.get("model") or "Min", session.get("provider") or "deepseek", callback,
             resume=True, continuation=True,
+            restored_agent_state=restored_agent_state,
             thinking_intensity=str(session.get("thinking_intensity") or "medium"),
             authorized_target=(authorized_target if attachment_target else None),
-            run_mode=str(target_info.get("run_mode") or "standard").strip().lower() or "standard",
+            run_mode=run_mode,
             mission_mode=str(target_info.get("mission_mode") or "").strip(),
             auto_scope_expand=bool(target_info.get("auto_scope_expand", False)),
             fast_summary=bool(target_info.get("fast_summary", True)),
