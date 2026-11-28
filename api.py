@@ -3979,7 +3979,8 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
     session_file = _sessions_dir / f"{session_id}.json"
     if not session_file.is_file():
         return {"session_id": session_id, "assets": [], "endpoints": [],
-                "attempts": [],
+                "attempts": [], "containment_approved": False,
+                "containment_actions": [],
                 "attack_chain": [], "hypotheses": [], "findings": [],
                 "iocs": [], "verdicts": []}
 
@@ -4004,6 +4005,9 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
         "endpoints": mission.get("endpoints") or [],
         # 行动时间线：每次专家派遣的起止时间与信息增益（AttemptRecord）
         "attempts": mission.get("attempts") or [],
+        # 处置通道：操作员授权状态与已执行的处置动作（蓝队）
+        "containment_approved": bool(mission.get("containment_approved")),
+        "containment_actions": mission.get("containment_actions") or [],
         "attack_chain": mission.get("attack_chain") or [],
         "hypotheses": mission.get("hypotheses") or [],
         "findings": mission.get("findings") or [],

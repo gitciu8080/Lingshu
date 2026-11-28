@@ -142,6 +142,10 @@ export type SessionIntel = {
   attempts?: { id: string; action_type: string; agent: string; target: string;
     status: string; information_gain?: string; result_summary?: string;
     started_at?: string; completed_at?: string }[];
+  containment_approved?: boolean;
+  containment_actions?: { kind: string; target: string; command: string;
+    rollback?: string; reversible?: boolean;
+    result?: { returncode?: number | null } }[];
   attack_chain: { objective?: string; report?: string; service?: string;
                   cve?: string; timestamp?: string }[];
   hypotheses: { id?: string; statement?: string; status?: string;
@@ -561,6 +565,11 @@ export function ReportsView({ sessions, activeId, onSelect }: {
 }) {
   const { intel, loading } = useSessionIntel(activeId);
   const attempts = intel?.attempts ?? [];
+  const [consent, setConsent] = useState<boolean | null>(null);
+  const [consentBusy, setConsentBusy] = useState(false);
+  const containmentApproved = consent ?? intel?.containment_approved ?? false;
+  const containmentActions = intel?.containment_actions ?? [];
+  useEffect(() => { setConsent(null); }, [activeId]);
   const [summary, setSummary] = useState("");
   const [artifacts, setArtifacts] = useState<
     { path: string; size: number; modified_at: string }[]
@@ -626,6 +635,66 @@ export function ReportsView({ sessions, activeId, onSelect }: {
         <EmptyHint text="加载中…" />
       ) : (
         <>
+          {activeId ? (
+            <section className="report-card">
+              <header>
+                处置通道 <span>{containmentApproved ? "已授权" : "未授权"}</span>
+              </header>
+              <div className="map-toolbar">
+                <button
+                  type="button"
+                  className={containmentApproved ? "quiet-button" : "danger-button"}
+                  disabled={consentBusy}
+                  onClick={async () => {
+                    setConsentBusy(true);
+                    try {
+                      const result = await api.containmentConsent(
+                        activeId, !containmentApproved,
+                      );
+                      setConsent(result.containment_approved);
+                      setNotice(
+                        result.containment_approved
+                          ? "已授权处置：Agent 可执行封禁/隔离，命令与回滚均入审计链"
+                          : "已撤销处置授权",
+                      );
+                    } catch (err) {
+                      setNotice(`处置授权失败：${String(err)}`);
+                    } finally {
+                      setConsentBusy(false);
+                    }
+                  }}
+                >
+                  {containmentApproved ? "撤销处置授权" : "授权处置"}
+                </button>
+                <span className="mini muted">
+                  处置会改本机状态（防火墙/隔离目录）。授权后 Agent 才可执行，
+                  且只能走封闭动作目录；每条命令都带回滚记录。
+                </span>
+              </div>
+              {containmentActions.length ? (
+                <div className="superadmin-table-wrap">
+                  <table className="superadmin-table">
+                    <thead>
+                      <tr><th>动作</th><th>目标</th><th>命令</th><th>返回码</th><th>回滚</th></tr>
+                    </thead>
+                    <tbody>
+                      {containmentActions.slice().reverse().map((item, index) => (
+                        <tr key={`${item.kind}:${item.target}:${index}`}>
+                          <td><code>{item.kind}</code></td>
+                          <td>{item.target}</td>
+                          <td><code>{item.command}</code></td>
+                          <td>{item.result?.returncode ?? "—"}</td>
+                          <td>{item.rollback ? <code>{item.rollback}</code> : "不可逆"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="mini muted">尚未执行任何处置动作。</p>
+              )}
+            </section>
+          ) : null}
           {attempts.length ? (
             <section className="report-card">
               <header>行动时间线 <span>{attempts.length}</span></header>

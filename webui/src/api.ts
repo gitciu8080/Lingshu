@@ -536,6 +536,11 @@ export const api = {
     request(`/api/session/${encodeURIComponent(id)}/cancel`, {
       method: "POST",
     }),
+  containmentConsent: (id: string, grant: boolean) =>
+    request<{ session_id: string; containment_approved: boolean }>(
+      `/api/session/${encodeURIComponent(id)}/containment-consent?grant=${grant}`,
+      { method: "POST" },
+    ),
   remove: (id: string) =>
     request(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" }),
   approval: (id: string) =>
@@ -565,6 +570,10 @@ export const api = {
       attempts: { id: string; action_type: string; agent: string; target: string;
         status: string; information_gain?: string; result_summary?: string;
         started_at?: string; completed_at?: string }[];
+      containment_approved: boolean;
+      containment_actions: { kind: string; target: string; command: string;
+        rollback?: string; reversible?: boolean;
+        result?: { returncode?: number | null } }[];
       attack_chain: { objective?: string; report?: string; service?: string;
         cve?: string }[];
       hypotheses: { id?: string; statement?: string; status?: string }[];
