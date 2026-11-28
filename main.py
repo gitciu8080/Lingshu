@@ -2076,6 +2076,26 @@ async def run_mission(
         mission.authorized_scope = updated_scope
         store.save(mission)
 
+    # ── 常驻运行容器（M1）：此时 mission/store/scope 已就绪，先建壳 ──
+    # 只做"持有引用"，不改下方任何控制流；workspace / models / experts /
+    # approval_broker 在各自创建处随后挂载（下一步接线），在那之前 runtime
+    # 只是这些对象的别名容器，读取方仍用原局部变量——行为完全等价。
+    from core.session_runner import MissionRuntime
+
+    # 注意：本作用域已有 `runtime`（RuntimeConfig），此处必须用不同名字，
+    # 否则会遮蔽配置对象（workspace_mode/command_timeout 等全部失效）。
+    mission_runtime = MissionRuntime(
+        mission=mission,
+        store=store,
+        scope_registry=scope_registry,
+        event_callback=event_callback,
+        steering_state=steering_state if steering_state is not None else {},
+        run_mode=run_mode,
+        mission_mode=mission.mission_mode or mission_mode,
+        target=str(target or ""),
+        goal=str(goal or ""),
+    )
+
     # ── v0.3.0：Workspace v2 标识 ──
     # CLI 模式（无 session_id）生成任务级 mission_id，保证 workspace 隔离；
     # 角色会话 ID 统一为 {mission_id}-{role}，offload 落到各自分区。
