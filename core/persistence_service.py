@@ -199,11 +199,23 @@ async def reconcile_mission_states(sessions_dir: str | Path) -> int:
         session = sessions.get(session_id)
         if session is None:
             continue
+        # DB 已是终态就不再按 JSON 反推：异常收尾（api 层兜底 failed）不会回写
+        # Mission JSON 的 phase，于是 JSON 停在 analysis、DB 记 failed 是常态。
+        # 不跳过的话每次启动都算出 200+ 条「改判」，真正落库时又被
+        # _merge_terminal_fields 的终结性守卫拦掉——除了日志噪音什么都没发生。
+        if str(session.get("status") or "") in {"completed", "failed", "cancelled"}:
+            continue
         phase = str(data.get("phase") or session.get("phase") or "planning")
         terminal = phase in {"completed", "failed", "cancelled"}
+        # interrupted 表达「当前没有任何进程在执行它」，与 phase 停在哪个阶段
+        # 互不矛盾；启动收敛（core.retention.reconcile_orphan_sessions）写下的
+        # 状态不能被投影复活成 active，否则每次重启都会产生一轮无意义改判。
+        status = phase if terminal else "active"
+        if not terminal and session.get("status") == "interrupted":
+            status = "interrupted"
         fields = {
             "phase": phase,
-            "status": phase if terminal else "active",
+            "status": status,
             "success": data.get("success"),
             "flag": data.get("flag"),
             "summary": data.get("summary") or "",

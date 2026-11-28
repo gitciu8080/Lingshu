@@ -805,3 +805,89 @@ def get_history_page(
         raise
     finally:
         conn.close()
+
+
+# ── 保留策略支撑（core/retention.py 使用） ──
+
+def session_retention_facts() -> list[dict]:
+    """返回保留策略所需的轻量会话投影（不读消息，不做 join）。
+
+    只取判断清理所需的四个字段：状态、阶段、恢复状态、最后更新时间。
+    """
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            """SELECT id, user_id, status, phase, resume_status, created_at, updated_at
+               FROM sessions""",
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+@_retry_locked_write
+def mark_sessions_interrupted(session_ids: list[str]) -> int:
+    """批量把会话投影标为 interrupted（进程重启后的孤儿收敛）。
+
+    刻意不刷新 updated_at：中断是「进程不再持有它」这一事实，不代表用户又
+    活动过。时间字段要留给排序与保留策略，被启动动作顶到当下会让旧会话伪装
+    成新会话。phase 同样保持原值——恢复入口依赖它仍是非终态。
+
+    resume_status 一律不动：它只是 checkpoint.json 的投影，恢复闸门直接用
+    workspace summary 读 checkpoint，DB 这一列没有任何读取方。改它会让启动
+    投影（persistence_service）下一轮按 JSON 原值改回来，白白制造改判。
+    """
+    cleaned = [str(item) for item in session_ids if str(item or "").strip()]
+    if not cleaned:
+        return 0
+    conn = get_db()
+    try:
+        placeholders = ",".join("?" for _ in cleaned)
+        cursor = conn.execute(
+            f"""UPDATE sessions SET status = 'interrupted'
+                 WHERE id IN ({placeholders}) AND status = 'active'""",
+            cleaned,
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0)
+    finally:
+        conn.close()
+
+
+@_retry_locked_write
+def delete_messages_for_sessions(session_ids: list[str]) -> int:
+    """删除指定会话的全部消息行（调用方须已把它们归档到 JSONL）。"""
+    cleaned = [str(item) for item in session_ids if str(item or "").strip()]
+    if not cleaned:
+        return 0
+    conn = get_db()
+    try:
+        removed = 0
+        for start in range(0, len(cleaned), 200):
+            chunk = cleaned[start:start + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = conn.execute(
+                f"DELETE FROM session_messages WHERE session_id IN ({placeholders})",
+                chunk,
+            )
+            removed += int(cursor.rowcount or 0)
+        conn.execute(
+            f"""DELETE FROM session_stream_snapshots
+                 WHERE session_id IN ({",".join("?" for _ in cleaned)})""",
+            cleaned,
+        )
+        conn.commit()
+        return removed
+    finally:
+        conn.close()
+
+
+def vacuum() -> None:
+    """回收已删除行占用的页空间；WAL 模式下需要独占写入窗口。"""
+    conn = get_db()
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("VACUUM")
+        conn.commit()
+    finally:
+        conn.close()
