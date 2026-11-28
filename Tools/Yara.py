@@ -90,6 +90,59 @@ def _parse_output(text: str) -> list[dict[str, Any]]:
     return results
 
 
+def rules_dir(root: Path) -> Path:
+    """规则目录：<root>/rules，不存在时按需创建。"""
+    target = root.resolve() / "rules"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+_RULE_NAME_RE = __import__("re").compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def write_rule(root: Path, name: str, content: str) -> dict[str, Any]:
+    """把一条规则写进 <root>/rules/<name>.yar。
+
+    这是 detect 角色唯一的写权限，刻意锁死：
+    - 文件名只允许字母/数字/下划线/点/连字符，最长 64；
+    - 只能落在 rules/ 目录下，不接受子路径或绝对路径；
+    - 内容必须是含 `rule` 关键字的非空文本，且体积受限。
+    """
+    cleaned = str(name or "").strip()
+    if cleaned.lower().endswith(".yar"):
+        cleaned = cleaned[:-4]
+    if not _RULE_NAME_RE.fullmatch(cleaned):
+        raise YaraError(f"规则名不合法（只允许字母数字 _ . -）：{name!r}")
+    body = str(content or "")
+    if "rule " not in body:
+        raise YaraError("规则内容缺少 `rule` 定义")
+    if len(body) > 20000:
+        raise YaraError("规则内容过长（上限 20000 字符）")
+    directory = rules_dir(root)
+    path = directory / f"{cleaned}.yar"
+    if directory.resolve() not in path.resolve().parents:
+        raise YaraError("规则路径越界")
+    path.write_text(body, encoding="utf-8")
+    return {"name": cleaned, "path": str(path), "chars": len(body)}
+
+
+def list_rules(root: Path) -> list[dict[str, Any]]:
+    directory = root.resolve() / "rules"
+    if not directory.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for path in sorted(directory.glob("*.yar")):
+        try:
+            items.append({
+                "name": path.stem,
+                "path": str(path),
+                "chars": path.stat().st_size,
+            })
+        except OSError:
+            continue
+    return items
+
+
 async def scan(
     rules_path: str,
     target_path: str,

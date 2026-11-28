@@ -29,7 +29,9 @@ from Tools.tooling import (
 FAST_CAPTAIN_EXPERT = "Blade - 快速行动指挥官"
 
 # spawn_expert 允许的角色（与 main.py fast 分支装配的专家一一对应）
-SPAWN_ROLES: tuple[str, ...] = ("attack", "reverse", "triage", "recon", "analysis", "hunt")
+SPAWN_ROLES: tuple[str, ...] = (
+    "attack", "reverse", "triage", "recon", "analysis", "hunt", "detect",
+)
 
 _ROLE_DESCRIPTIONS: dict[str, str] = {
     "attack": "攻击专家（按题型 web/pwn/crypto/forensics/misc 自动装配技能）",
@@ -38,6 +40,7 @@ _ROLE_DESCRIPTIONS: dict[str, str] = {
     "recon": "网络侦察专家（仅授权目标的被动侦察）",
     "analysis": "漏洞研判专家（CVE 检索与纯推理，不执行命令）",
     "hunt": "威胁狩猎专家（只读检索日志/流量/主机快照，输出时间线与结论）",
+    "detect": "检测工程师（写 YARA 规则并用样本自验，闭环交付可复用检测）",
 }
 
 _REPORT_LIMIT = 4000

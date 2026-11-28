@@ -65,6 +65,7 @@ from agent.categorize import (  # 题型自动分类与 Recon 后二次分类
 )
 from agent.Orchestrator import create_orchestrator_agent  # 战术调度核心 Agent
 from agent.Captain import create_fast_captain_agent  # 快速模式指挥官（fast）
+from agent.Detect import DETECT_EXPERT, create_detect_agent
 from agent.Hunt import HUNT_EXPERT, create_hunt_agent
 from agent.Recon import (
     create_artifact_triage_agent,  # 文件/归档目标的侦察（triage）Agent
@@ -3619,6 +3620,24 @@ async def run_mission(
                     workspace_root=str(ws_root) if ws_root else None,
                 ),
             )
+            # 检测工程师：写规则（锁在 rules/）+ YARA 自验，其余只读。
+            detect = LazyAgent(
+                DETECT_EXPERT,
+                lambda: create_detect_agent(
+                    _role_model("recon"),
+                    workdir=str(command_workdir),
+                    timeout=runtime.command_timeout,
+                    scope_registry=scope_registry,
+                    artifact_root=ws_root,
+                    offloader=workspace,
+                    context_config=_role_context("recon"),
+                    state=(
+                        build_role_agent_state(mission_id, "detect")
+                        if use_v2_workspace else None
+                    ),
+                    workspace_root=str(ws_root) if ws_root else None,
+                ),
+            )
             main_agent = create_fast_captain_agent(
                 _role_model("orchestrator"),
                 experts={
@@ -3628,6 +3647,7 @@ async def run_mission(
                     "recon": _as_lazy(network_recon) or _as_lazy(recon),
                     "analysis": analysis,
                     "hunt": hunt,
+                    "detect": detect,
                 },
                 mission=mission,
                 store=store,
