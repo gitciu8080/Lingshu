@@ -29,7 +29,8 @@ class ResumeSkipPlanningTest(unittest.TestCase):
     def test_elif_guard_exists(self) -> None:
         src = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn(
-            "elif resume and mission.plan_items and mission.phase != Phase.PLANNING:",
+            "elif resume and mission_runtime.mission.plan_items"
+            " and mission_runtime.mission.phase != Phase.PLANNING:",
             src,
         )
         self.assertIn("brain_planning_skipped_on_resume", src)

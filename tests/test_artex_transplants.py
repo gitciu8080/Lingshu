@@ -257,9 +257,10 @@ class CreateModelWiringTest(unittest.TestCase):
 class AssetHintContractTest(unittest.TestCase):
     def test_mount_point_exists(self) -> None:
         src = (ROOT / "main.py").read_text(encoding="utf-8")
-        self.assertIn("new_assets = mission.assets[_asset_mark:]", src)
+        # 读取点已迁至运行时容器（M1）：mission 局部变量不复存在
+        self.assertIn("new_assets = mission_runtime.mission.assets[_asset_mark:]", src)
         self.assertIn("[资产图更新]", src)
-        self.assertIn("_asset_mark = len(mission.assets)", src)
+        self.assertIn("_asset_mark = len(mission_runtime.mission.assets)", src)
 
 
 # ── T3：冷事实摘要 ────────────────────────────────────────────────

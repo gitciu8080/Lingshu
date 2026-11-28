@@ -2079,9 +2079,9 @@ async def run_mission(
     # ── 常驻运行容器（M1）：此时 mission/store/scope 已就绪，先建壳 ──
     # 只做"持有引用"，不改下方任何控制流；workspace / models / experts /
     # approval_broker 在各自创建处随后挂载（下一步接线）。
-    # 迁移进度：workspace 已全量改读 runtime；store 段自此行起销毁局部绑定
-    # （访问 runtime.store），mission 仍是局部变量（下一段解决——resume 分支
-    # 的 `mission = existing` 重新赋值正是它不能和 store 同批处理的原因）。
+    # 迁移已完成：mission/store/workspace 的读取点全部改走 mission_runtime.*，
+    # 建壳之后不再有同名局部变量（见下方 del），后续 serve_turns 拆分直接以
+    # runtime 为唯一入口。
     from core.session_runner import MissionRuntime
 
     # 注意：本作用域已有 `runtime`（RuntimeConfig），此处必须用不同名字，
@@ -2097,9 +2097,11 @@ async def run_mission(
         target=str(target or ""),
         goal=str(goal or ""),
     )
-    # store 迁移护栏：销毁局部绑定后，任何漏改的 `store.` 读写都会立刻抛
-    # NameError，而不是静默读旧对象。
-    del store
+    # 迁移护栏：销毁局部绑定后，任何漏改的 `store.` / `mission.` 读写都会
+    # 立刻抛 NameError，而不是静默读旧对象。mission 放到最后一段，是因为
+    # resume 分支的 `mission = existing` 会在建壳之前重新赋值——建壳之后
+    # runtime 拿到的已是最终对象，此时销毁局部绑定才安全。
+    del store, mission
 
     # ── v0.3.0：Workspace v2 标识 ──
     # CLI 模式（无 session_id）生成任务级 mission_id，保证 workspace 隔离；
@@ -2111,37 +2113,37 @@ async def run_mission(
         mission_id = session_id
     use_v2_workspace = runtime.workspace_mode == "local"
     if use_v2_workspace:
-        mission.workspace_id = ws_service.workspace_id(user_id, mission_id)
+        mission_runtime.mission.workspace_id = ws_service.workspace_id(user_id, mission_id)
         # 安全检查点镜像写入工作区 mission/checkpoint.json（权威 JSON 的原子副本）
         mission_runtime.store.bind_checkpoint_path(ws_service.checkpoint_path(user_id, mission_id))
     if not resume:
-        mission_runtime.store.save(mission)
+        mission_runtime.store.save(mission_runtime.mission)
 
     # ── 人工审批协调器（首次进入攻击阶段前的人工闸门） ──
     approval_broker = _ApprovalBroker(event_callback, input_queue)
     # 常驻容器挂载点 1/4：审批 broker 必须跨回合存活，否则挂起的审批会随
     # 回合结束丢失。挂载后读取方仍用局部变量，行为不变。
     mission_runtime.approval_broker = approval_broker
-    if run_mode == "fast" and mission.mission_mode == "ctf":
+    if run_mode == "fast" and mission_runtime.mission.mission_mode == "ctf":
         # 快速模式：CTF 靶机为短生命周期沙箱，exploitation 审批自动预置
         # （审计可追溯）。**仅限 ctf**——fast 同样支持 incident_response 与
         # 授权渗透，那两类场景自动放行 WebShell 写/执行在语义上不成立：
         # 取证要求只读保全，授权渗透要求人工闸门。
-        if not mission.exploitation_approved:
-            mission.exploitation_approved = True
-            mission.exploitation_approval_status = "approved"
-            mission.exploitation_approval_decision = "fast_mode_auto_approved"
-            mission.record(
+        if not mission_runtime.mission.exploitation_approved:
+            mission_runtime.mission.exploitation_approved = True
+            mission_runtime.mission.exploitation_approval_status = "approved"
+            mission_runtime.mission.exploitation_approval_decision = "fast_mode_auto_approved"
+            mission_runtime.mission.record(
                 "system", "exploitation_auto_approved_fast_mode",
                 reason="快速模式预置审批（CTF 沙箱场景）",
             )
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
     elif run_mode == "fast":
         # 非 ctf 的 fast 任务保持未审批：需审批的动作（AntSword 写/执行等）
         # 会被拒，属 fail-safe。fast 没有审批请求工具，不提供自动放行。
-        mission.record(
+        mission_runtime.mission.record(
             "system", "exploitation_auto_approval_skipped",
-            mission_mode=mission.mission_mode,
+            mission_mode=mission_runtime.mission.mission_mode,
             reason="仅 ctf 快速模式自动预置利用审批",
         )
 
@@ -2155,13 +2157,13 @@ async def run_mission(
         and mission_mode in {"authorized_pentest", "hybrid_taskbook"}
         and taskbook_pending_targets
     ):
-        mission.record(
+        mission_runtime.mission.record(
             "system",
             "scope_approval_deferred",
             targets=list(taskbook_pending_targets),
             note="启动不阻塞；首次网络动作前经 ensure_scope_approved 惰性审批",
         )
-        mission_runtime.store.save(mission)
+        mission_runtime.store.save(mission_runtime.mission)
 
     async def ensure_scope_approved() -> bool:
         """惰性范围审批：首次真正需要访问未预授权的声明目标时才请求人工审批。
@@ -2175,7 +2177,7 @@ async def run_mission(
         - denied → 拒绝。
         """
         targets = sorted({
-            *(str(item) for item in (mission.declared_scope or {}).get("targets") or []),
+            *(str(item) for item in (mission_runtime.mission.declared_scope or {}).get("targets") or []),
             *declared_network_targets,
         })
         unauthorized = [
@@ -2183,32 +2185,32 @@ async def run_mission(
             if not scope_registry.is_target_allowed(item)
         ]
         if not unauthorized:
-            if mission.scope_approval_status == "pending":
-                mission.scope_approval_status = "approved"
-                if not mission.scope_approval_decision:
-                    mission.scope_approval_decision = "声明目标均已预授权"
-                mission.scope_approval_resolved_at = datetime.now().astimezone().isoformat()
-                mission_runtime.store.save(mission)
+            if mission_runtime.mission.scope_approval_status == "pending":
+                mission_runtime.mission.scope_approval_status = "approved"
+                if not mission_runtime.mission.scope_approval_decision:
+                    mission_runtime.mission.scope_approval_decision = "声明目标均已预授权"
+                mission_runtime.mission.scope_approval_resolved_at = datetime.now().astimezone().isoformat()
+                mission_runtime.store.save(mission_runtime.mission)
                 if event_callback is not None:
                     event_callback(
                         "approval_resolved",
                         approved=True,
-                        decision=mission.scope_approval_decision,
+                        decision=mission_runtime.mission.scope_approval_decision,
                         approval_type="scope",
                         agent="system",
                     )
-            return mission.scope_approval_status != "denied"
-        if mission.scope_approval_status == "denied":
+            return mission_runtime.mission.scope_approval_status != "denied"
+        if mission_runtime.mission.scope_approval_status == "denied":
             return False
-        if not mission.scope_approval_requested_at:
-            mission.scope_approval_requested_at = datetime.now().astimezone().isoformat()
-            mission_runtime.store.save(mission)
+        if not mission_runtime.mission.scope_approval_requested_at:
+            mission_runtime.mission.scope_approval_requested_at = datetime.now().astimezone().isoformat()
+            mission_runtime.store.save(mission_runtime.mission)
         scope_result = await approval_broker.request(
             "任务书声明了网络执行目标，需要确认本轮允许访问的范围。",
             {
                 "approval_type": "scope",
-                "target": mission.target,
-                "goal": mission.goal,
+                "target": mission_runtime.mission.target,
+                "goal": mission_runtime.mission.goal,
                 "scope_request": {
                     "targets": unauthorized,
                     "source": "taskbook",
@@ -2217,41 +2219,41 @@ async def run_mission(
             },
         )
         approved = bool(scope_result.get("approved"))
-        mission.scope_approval_status = "approved" if approved else "denied"
-        mission.scope_approval_decision = str(
+        mission_runtime.mission.scope_approval_status = "approved" if approved else "denied"
+        mission_runtime.mission.scope_approval_decision = str(
             scope_result.get("decision") or ("批准" if approved else "拒绝")
         )
-        mission.scope_approval_resolved_at = datetime.now().astimezone().isoformat()
+        mission_runtime.mission.scope_approval_resolved_at = datetime.now().astimezone().isoformat()
         if approved:
             for declared_target in unauthorized:
                 declared_spec = normalize_target(declared_target)
                 if declared_spec.host:
                     scope_registry.add_base_target(declared_spec.host)
-            mission.authorized_scope = scope_registry.snapshot()
-            mission_runtime.store.checkpoint(mission, "scope_approval_approved")
+            mission_runtime.mission.authorized_scope = scope_registry.snapshot()
+            mission_runtime.store.checkpoint(mission_runtime.mission, "scope_approval_approved")
         else:
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
         return approved
 
     # ── P0：Brain 前能力预检 ──
     capability_preflight = _capability_preflight(
-        mission.mission_mode or mission_mode,
+        mission_runtime.mission.mission_mode or mission_mode,
         target_spec,
-        str((mission.category_decision or {}).get("primary") or category_decision.primary),
+        str((mission_runtime.mission.category_decision or {}).get("primary") or category_decision.primary),
     )
     if scope_denied:
         capability_preflight.update({
             "status": "blocked",
             "message": "任务书网络范围未获批准；禁止启动网络 Recon/Attack，只能安全收尾或等待重新授权。",
         })
-    mission.record("system", "capability_preflight", **capability_preflight)
-    mission_runtime.store.save(mission)
+    mission_runtime.mission.record("system", "capability_preflight", **capability_preflight)
+    mission_runtime.store.save(mission_runtime.mission)
 
     def _push_target_info(extra: dict | None = None) -> None:
         """向 SSE 订阅者推送靶机信息快照。"""
         if event_callback is not None:
             active_hypotheses = [
-                item for item in mission.hypotheses
+                item for item in mission_runtime.mission.hypotheses
                 if item.status not in {"rejected", "confirmed"}
             ]
             current_hypothesis = next(
@@ -2273,27 +2275,27 @@ async def run_mission(
                 }
 
             payload = {
-                "target": mission.target,
-                "goal": mission.goal,
-                "mission_mode": mission.mission_mode,
-                "category_decision": mission.category_decision,
-                "declared_scope": mission.declared_scope,
-                "authorized_scope": mission.authorized_scope,
-                "scope_approval_status": mission.scope_approval_status,
-                "scope_approval_decision": mission.scope_approval_decision,
+                "target": mission_runtime.mission.target,
+                "goal": mission_runtime.mission.goal,
+                "mission_mode": mission_runtime.mission.mission_mode,
+                "category_decision": mission_runtime.mission.category_decision,
+                "declared_scope": mission_runtime.mission.declared_scope,
+                "authorized_scope": mission_runtime.mission.authorized_scope,
+                "scope_approval_status": mission_runtime.mission.scope_approval_status,
+                "scope_approval_decision": mission_runtime.mission.scope_approval_decision,
                 "capability_preflight": capability_preflight,
-                "phase": mission.phase.value,
-                "exploitation_approved": mission.exploitation_approved,
-                "exploitation_approval_status": mission.exploitation_approval_status,
-                "exploitation_approval_decision": mission.exploitation_approval_decision,
-                "exploitation_approval_requested_at": mission.exploitation_approval_requested_at,
-                "exploitation_approval_resolved_at": mission.exploitation_approval_resolved_at,
+                "phase": mission_runtime.mission.phase.value,
+                "exploitation_approved": mission_runtime.mission.exploitation_approved,
+                "exploitation_approval_status": mission_runtime.mission.exploitation_approval_status,
+                "exploitation_approval_decision": mission_runtime.mission.exploitation_approval_decision,
+                "exploitation_approval_requested_at": mission_runtime.mission.exploitation_approval_requested_at,
+                "exploitation_approval_resolved_at": mission_runtime.mission.exploitation_approval_resolved_at,
                 "hypotheses": [hypothesis_payload(item) for item in active_hypotheses[-12:]],
                 "active_hypothesis": (
                     hypothesis_payload(current_hypothesis) if current_hypothesis else None
                 ),
-                "findings_count": len(mission.findings),
-                "flag": mission.flag,
+                "findings_count": len(mission_runtime.mission.findings),
+                "flag": mission_runtime.mission.flag,
             }
             if extra:
                 payload.update(extra)
@@ -2359,25 +2361,25 @@ async def run_mission(
     # 读到的就是它）；try 内正常赋值，不再有同名局部变量。
     try:
         def _record_tool_json_failure(evidence: dict[str, Any]) -> None:
-            mission.record("system", "tool_json_validation_failed", **evidence)
+            mission_runtime.mission.record("system", "tool_json_validation_failed", **evidence)
             tool_name = str(evidence.get("tool_name") or "unknown")
             signature, _ = compute_tool_signature(
-                tool_name, mission.target,
+                tool_name, mission_runtime.mission.target,
                 {"arguments_sha256": str(evidence.get("arguments_sha256") or "")},
             )
-            action = mission.begin_action(
-                signature, tool_name, mission.target,
+            action = mission_runtime.mission.begin_action(
+                signature, tool_name, mission_runtime.mission.target,
                 {"arguments_preview": str(evidence.get("arguments_preview") or "")},
                 context="严格 JSON/schema 参数校验", retry_count=1,
             )
-            mission.finish_action(
+            mission_runtime.mission.finish_action(
                 action, status="failure",
                 result=str(evidence.get("error") or "工具参数校验失败"),
                 result_valid=False, failure_type="parameter",
                 failure_reason=str(evidence.get("error") or "工具参数校验失败"),
                 resolution="modify_parameters",
             )
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
             if event_callback is not None:
                 event_callback(
                     "system_notice",
@@ -2404,22 +2406,22 @@ async def run_mission(
                 if tool_name in lifecycle_exempt_tools:
                     return {"decision": "execute"}
                 signature, fields = compute_tool_signature(
-                    tool_name, mission.target, parameters,
+                    tool_name, mission_runtime.mission.target, parameters,
                 )
                 previous = next((
-                    item for item in reversed(mission.action_history)
+                    item for item in reversed(mission_runtime.mission.action_history)
                     if item.signature == signature
                 ), None)
                 hypothesis_id = str(parameters.get("hypothesis_id") or "")
                 hypothesis = next((
-                    item for item in mission.hypotheses if item.id == hypothesis_id
+                    item for item in mission_runtime.mission.hypotheses if item.id == hypothesis_id
                 ), None) if hypothesis_id else None
                 if hypothesis is not None and hypothesis.status == "rejected":
-                    mission.record(
+                    mission_runtime.mission.record(
                         "system", "action_path_stopped", tool=tool_name,
                         signature=signature, hypothesis_id=hypothesis.id,
                     )
-                    mission_runtime.store.save(mission)
+                    mission_runtime.store.save(mission_runtime.mission)
                     _push_target_info()
                     return {
                         "decision": "blocked",
@@ -2435,28 +2437,28 @@ async def run_mission(
                 if previous is not None and previous.status in {"success", "cached"} \
                         and previous.result_valid \
                         and not _is_session_lifecycle_tool(tool_name):
-                    cached = mission.begin_action(
+                    cached = mission_runtime.mission.begin_action(
                         signature, tool_name, fields["target"], parameters,
                         context=fields["context"], endpoint=fields["endpoint"],
                         method=fields["method"], payload=fields["payload"],
                         command=fields["command"], hypothesis_id=hypothesis_id,
                         decision="cached",
                     )
-                    mission.finish_action(
+                    mission_runtime.mission.finish_action(
                         cached, status="cached", result=previous.result_summary,
                         result_valid=True,
                     )
                     if cached.hypothesis_id and previous.result_summary:
-                        evidence = mission.add_evidence(
+                        evidence = mission_runtime.mission.add_evidence(
                             previous.tool, "cached_tool_result",
                             previous.result_summary, confidence=0.7,
                         )
                         current_hypothesis = next((
-                            item for item in mission.hypotheses
+                            item for item in mission_runtime.mission.hypotheses
                             if item.id == cached.hypothesis_id
                         ), None)
                         if current_hypothesis is not None:
-                            mission.update_hypothesis(
+                            mission_runtime.mission.update_hypothesis(
                                 current_hypothesis.id,
                                 status=(
                                     "supported" if has_success_signal(previous.result_summary)
@@ -2465,7 +2467,7 @@ async def run_mission(
                                 supporting_evidence=[evidence.id],
                                 action_id=cached.id,
                             )
-                    mission_runtime.store.save(mission)
+                    mission_runtime.store.save(mission_runtime.mission)
                     _push_target_info()
                     return {
                         "decision": "cached",
@@ -2480,22 +2482,22 @@ async def run_mission(
                     # already_running 无限期阻断。判定陈旧则收敛为失败并放行
                     # 本次执行；否则维持并发阻断。
                     if _attempt_started_at_stale(str(previous.started_at)):
-                        mission.finish_attempt(
+                        mission_runtime.mission.finish_attempt(
                             previous, "failure",
                             "陈旧 running attempt 自动过期（历史异常逃逸残留）",
                         )
-                        mission.record(
+                        mission_runtime.mission.record(
                             "system", "stale_attempt_expired",
                             attempt_id=previous.id, tool=tool_name,
                         )
-                        mission_runtime.store.save(mission)
+                        mission_runtime.store.save(mission_runtime.mission)
                     else:
-                        mission.record(
+                        mission_runtime.mission.record(
                             "system", "action_duplicate_blocked", tool=tool_name,
                             signature=signature, previous_action_id=previous.id,
                             reason="already_running",
                         )
-                        mission_runtime.store.save(mission)
+                        mission_runtime.store.save(mission_runtime.mission)
                         _push_target_info()
                         return {
                             "decision": "blocked",
@@ -2503,7 +2505,7 @@ async def run_mission(
                         }
 
                 matching_failures = [
-                    item for item in mission.failed_paths if item.signature == signature
+                    item for item in mission_runtime.mission.failed_paths if item.signature == signature
                 ]
                 retry_count = max(
                     (item.retry_count for item in matching_failures), default=-1,
@@ -2517,7 +2519,7 @@ async def run_mission(
                     if not retry_allowed:
                         resolution = last_failure.resolution
                         if hypothesis is not None:
-                            mission.update_hypothesis(
+                            mission_runtime.mission.update_hypothesis(
                                 hypothesis.id,
                                 # 调度、协议、记忆后端和阶段闸门故障不代表
                                 # 假设被证伪；只有明确反证才改变假设状态。
@@ -2529,13 +2531,13 @@ async def run_mission(
                                     else hypothesis.next_validation
                                 ),
                             )
-                        mission.record(
+                        mission_runtime.mission.record(
                             "system", "action_duplicate_blocked", tool=tool_name,
                             signature=signature, failed_path_id=last_failure.id,
                             failure_type=last_failure.failure_type,
                             resolution=resolution,
                         )
-                        mission_runtime.store.save(mission)
+                        mission_runtime.store.save(mission_runtime.mission)
                         _push_target_info()
                         return {
                             "decision": "blocked",
@@ -2545,7 +2547,7 @@ async def run_mission(
                                 "请修改参数/前置条件，或切换 Tool、方法或 Hypothesis；禁止原样重放。"
                             ),
                         }
-                action = mission.begin_action(
+                action = mission_runtime.mission.begin_action(
                     signature, tool_name, fields["target"], parameters,
                     context=fields["context"], endpoint=fields["endpoint"],
                     method=fields["method"], payload=fields["payload"],
@@ -2555,23 +2557,23 @@ async def run_mission(
                 )
                 # running 动作和 testing 假设在工具真正开始前先持久化并推送，
                 # 页面才能实时显示“当前正在验证什么”。
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
                 _push_target_info()
                 return {"decision": "execute", "action_id": action.id}
 
             action_id = str(payload.get("action_id") or "")
             action = next((
-                item for item in reversed(mission.action_history) if item.id == action_id
+                item for item in reversed(mission_runtime.mission.action_history) if item.id == action_id
             ), None)
             if action is None:
                 return {}
             result = str(payload.get("result") or "")
             if payload.get("cancelled"):
-                mission.finish_action(
+                mission_runtime.mission.finish_action(
                     action, status="interrupted", result=result,
                     result_valid=False,
                 )
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
                 _push_target_info()
                 return {}
             raised = bool(payload.get("raised") or payload.get("tool_error"))
@@ -2586,18 +2588,18 @@ async def run_mission(
                 )
             failure_type, reason, resolution = classify_failure(result, raised=raised)
             if failure_type is None and result.strip():
-                mission.finish_action(
+                mission_runtime.mission.finish_action(
                     action, status="success", result=result, result_valid=True,
                 )
                 if action.hypothesis_id:
-                    evidence = mission.add_evidence(
+                    evidence = mission_runtime.mission.add_evidence(
                         action.tool, "tool_result", result[:4000], confidence=0.7,
                     )
                     hypothesis = next((
-                        h for h in mission.hypotheses if h.id == action.hypothesis_id
+                        h for h in mission_runtime.mission.hypotheses if h.id == action.hypothesis_id
                     ), None)
                     if hypothesis is not None:
-                        mission.update_hypothesis(
+                        mission_runtime.mission.update_hypothesis(
                             hypothesis.id,
                             status="supported" if has_success_signal(result) else "testing",
                             supporting_evidence=[evidence.id],
@@ -2611,23 +2613,23 @@ async def run_mission(
                 failure_type = failure_type or "method"
                 hypothesis_failure = failure_type == "hypothesis_rejected"
                 if action.hypothesis_id and result.strip() and hypothesis_failure:
-                    evidence = mission.add_evidence(
+                    evidence = mission_runtime.mission.add_evidence(
                         action.tool, "tool_failure", result[:4000], confidence=0.7,
                     )
                     try:
-                        mission.update_hypothesis(
+                        mission_runtime.mission.update_hypothesis(
                             action.hypothesis_id,
                             opposing_evidence=[evidence.id], action_id=action.id,
                         )
                     except ValueError:
                         pass
-                mission.finish_action(
+                mission_runtime.mission.finish_action(
                     action, status="failure", result=result or "工具未返回有效结果",
                     result_valid=False, failure_type=failure_type,
                     failure_reason=reason or "工具未返回有效结果",
                     resolution=resolution or "fallback",
                 )
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
             _push_target_info()
             return {}
 
@@ -2681,14 +2683,14 @@ async def run_mission(
             if alias_resolved:
                 configured_model = runtime.qwen_model
                 runtime = replace(runtime, qwen_model=resolved_model)
-                mission.record(
+                mission_runtime.mission.record(
                     "system",
                     "model_alias_resolved",
                     provider="qwen",
                     configured_model=configured_model,
                     resolved_model=resolved_model,
                 )
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
                 if event_callback is not None:
                     event_callback(
                         "model_alias_resolved",
@@ -2746,7 +2748,7 @@ async def run_mission(
                 for _warning in _model_warnings:
                     logger.warning("[模型分工] %s", _warning)
                     print(f"[系统] [模型分工] {_warning}")
-                mission.record(
+                mission_runtime.mission.record(
                     "system", "agent_model_assignment",
                     roles={
                         role: {
@@ -2757,7 +2759,7 @@ async def run_mission(
                         for role, binding in _bindings.items()
                     },
                 )
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
 
         def _role_model(role: str):
             """角色绑定的模型实例；未绑定时回退共享主模型。
@@ -2826,7 +2828,7 @@ async def run_mission(
         async def _ensure_knowledge_context(consumer: str, focus: str = "") -> str:
             """按当前状态检索/复用知识，并持久化有界参考 Context。"""
             request = build_retrieval_request(
-                mission, consumer=consumer, focus=focus,
+                mission_runtime.mission, consumer=consumer, focus=focus,
             )
             if not request["needed"]:
                 print(
@@ -2835,18 +2837,18 @@ async def run_mission(
                 )
                 # 当前状态已无知识缺口时让旧 Context 失效，防止 context_layers
                 # 继续注入上一阶段的参考内容。审计事件仍保留历史可追溯性。
-                mission.knowledge_context = {
+                mission_runtime.mission.knowledge_context = {
                     **request, "status": "skipped", "context": "",
                     "result_count": 0, "filtered_count": 0, "sources": [],
                 }
-                mission.record(
+                mission_runtime.mission.record(
                     "system", "rag_skipped", consumer=consumer,
                     reason=request["reason"],
                 )
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
                 return ""
 
-            cached = mission.knowledge_context
+            cached = mission_runtime.mission.knowledge_context
             if (
                 cached.get("cache_key") == request["cache_key"]
                 and cached.get("status") in {"ready", "empty", "error"}
@@ -2857,18 +2859,18 @@ async def run_mission(
                     f"注入目标={consumer}，"
                     f"过滤后数量={int(cached.get('filtered_count') or 0)}"
                 )
-                mission.record(
+                mission_runtime.mission.record(
                     "system", "rag_cache_hit", consumer=consumer,
                     cache_key=request["cache_key"],
                     filtered_count=int(cached.get("filtered_count") or 0),
                 )
                 if context:
                     print(f"[RAG] 是否进入 Context=是，注入到={consumer}")
-                    mission.record(
+                    mission_runtime.mission.record(
                         "system", "rag_context_injected", consumer=consumer,
                         cache_hit=True,
                     )
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
                 return context
 
             print(
@@ -2888,12 +2890,12 @@ async def run_mission(
                     )),
                 )
                 context = str(retrieved.get("context") or "")
-                mission.knowledge_context = {
+                mission_runtime.mission.knowledge_context = {
                     **request,
                     **retrieved,
                     "status": "ready" if context else "empty",
                 }
-                mission.record(
+                mission_runtime.mission.record(
                     "system", "rag_retrieved", consumer=consumer,
                     reason=request["reason"], query=request["query"],
                     result_count=int(retrieved.get("result_count") or 0),
@@ -2907,25 +2909,25 @@ async def run_mission(
                 )
                 if context:
                     print(f"[RAG] 是否进入 Context=是，注入到={consumer}")
-                    mission.record(
+                    mission_runtime.mission.record(
                         "system", "rag_context_injected", consumer=consumer,
                         cache_hit=False,
                     )
                 else:
                     print("[RAG] 是否进入 Context=否，原因=过滤后无结果")
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
                 return context
             except Exception as exc:  # RAG 是可选参考层，失败不阻断主任务
-                mission.knowledge_context = {
+                mission_runtime.mission.knowledge_context = {
                     **request, "status": "error", "context": "",
                     "result_count": 0, "filtered_count": 0, "sources": [],
                     "error": str(exc)[:500],
                 }
-                mission.record(
+                mission_runtime.mission.record(
                     "system", "rag_retrieval_failed", consumer=consumer,
                     reason=request["reason"], error=str(exc)[:500],
                 )
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
                 logger.warning("[RAG] 检索失败，已安全降级: %s", exc)
                 return ""
         # AgentWorld 等本地 Qwen 对扁平参数工具更可靠；标准模式用于验证
@@ -2935,9 +2937,9 @@ async def run_mission(
         )
         if run_mode != "fast":
             brain_tools = (
-                [create_add_plan_tool(mission, mission_runtime.store, event_callback, default_origin="brain")]
+                [create_add_plan_tool(mission_runtime.mission, mission_runtime.store, event_callback, default_origin="brain")]
                 if qwen_flat_plan_tools
-                else [create_submit_plan_tool(mission, mission_runtime.store, event_callback)]
+                else [create_submit_plan_tool(mission_runtime.mission, mission_runtime.store, event_callback)]
             )
             brain = create_brain_agent(
                 _role_model("brain"),
@@ -3045,63 +3047,63 @@ async def run_mission(
             # ── 快速模式：跳过 bootstrap 侦察与 Brain 规划 ──
             # 初始分类即执行分类（指挥官可随时 spawn 其它角色纠错）；
             # 阶段直接推进到 ANALYSIS（ANALYSIS→COMPLETED/FAILED 均合法迁移）。
-            mission.plan = (
-                f"快速模式：单指挥官调度。目标：{mission.target}；"
+            mission_runtime.mission.plan = (
+                f"快速模式：单指挥官调度。目标：{mission_runtime.mission.target}；"
                 f"初始题型：{category_decision.primary}。"
             )
             _, expert_section = build_expert_assignments(
-                category_decision.primary, target_spec.kind, mission.plan, recon.name,
+                category_decision.primary, target_spec.kind, mission_runtime.mission.plan, recon.name,
             )
-            mission.title = prefix_session_title(
-                mission.session_id,
+            mission_runtime.mission.title = prefix_session_title(
+                mission_runtime.mission.session_id,
                 build_mission_title(
-                    category_decision.primary, target_spec.kind, mission.goal, mission.plan,
+                    category_decision.primary, target_spec.kind, mission_runtime.mission.goal, mission_runtime.mission.plan,
                 ),
             )
-            mission.record("system", "fast_mode_plan_skipped", category=category_decision.primary)
-            mission.record("system", "session_title_created", title=mission.title)
+            mission_runtime.mission.record("system", "fast_mode_plan_skipped", category=category_decision.primary)
+            mission_runtime.mission.record("system", "session_title_created", title=mission_runtime.mission.title)
             if event_callback is not None:
-                event_callback("session_title", title=mission.title, agent="system")
+                event_callback("session_title", title=mission_runtime.mission.title, agent="system")
             expert_roster_token = bind_expert_roster()
-            if mission.mission_mode == "incident_response":
-                mission.transition(Phase.IR_IDENTIFICATION, "应急响应：进入研判定位阶段")
+            if mission_runtime.mission.mission_mode == "incident_response":
+                mission_runtime.mission.transition(Phase.IR_IDENTIFICATION, "应急响应：进入研判定位阶段")
             else:
-                mission.transition(Phase.RECON, "快速模式跳过战略规划")
-                mission.transition(Phase.ANALYSIS, "快速模式直接进入执行")
-            mission_runtime.store.save(mission)
+                mission_runtime.mission.transition(Phase.RECON, "快速模式跳过战略规划")
+                mission_runtime.mission.transition(Phase.ANALYSIS, "快速模式直接进入执行")
+            mission_runtime.store.save(mission_runtime.mission)
             _push_target_info()
-        elif resume and mission.plan_items and mission.phase != Phase.PLANNING:
+        elif resume and mission_runtime.mission.plan_items and mission_runtime.mission.phase != Phase.PLANNING:
             # O7：断点续跑且权威 JSON 已有计划与进度——跳过 Brain 重规划。
             # 重跑规划有三重代价：一整轮规划 token；SubmitPlan 批量替换语义
             # 会把已执行到一半的 plan_items 状态（completed/failed）重置回
             # pending；收尾的阶段迁移（→RECON→ANALYSIS）会造成阶段回退。
             # 专家名册仍需绑定（进程重启后 roster 令牌丢失）。
-            mission.record(
+            mission_runtime.mission.record(
                 "system", "brain_planning_skipped_on_resume",
-                plan_items=len(mission.plan_items), phase=mission.phase.value,
+                plan_items=len(mission_runtime.mission.plan_items), phase=mission_runtime.mission.phase.value,
             )
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
             expert_roster_token = bind_expert_roster()
             print(
-                f"[Brain] 续跑检测：已有 {len(mission.plan_items)} 项计划"
-                f"（phase={mission.phase.value}），跳过重规划，沿用持久化计划与进度。"
+                f"[Brain] 续跑检测：已有 {len(mission_runtime.mission.plan_items)} 项计划"
+                f"（phase={mission_runtime.mission.phase.value}），跳过重规划，沿用持久化计划与进度。"
             )
         else:
             # ── 6b. 首轮 Recon/Triage 与二次分类 ──
             # 在 Attack/Reserve 创建前完成一次真实侦察，使接受后的分类能够直接
             # 决定后续专家名称、Skill 与类别工具。恢复任务不重复执行该动作。
             if not resume:
-                bootstrap_attempt = mission.begin_attempt(
+                bootstrap_attempt = mission_runtime.mission.begin_attempt(
                     "recon",
                     recon.name,
-                    mission.target,
+                    mission_runtime.mission.target,
                     {"focus": "首轮最小化侦察与题型确认"},
                 )
                 try:
                     if (
-                        mission.scope_approval_status == "denied"
-                        and mission.mission_mode in {"authorized_pentest", "hybrid_taskbook"}
-                        and (mission.declared_scope or {}).get("targets")
+                        mission_runtime.mission.scope_approval_status == "denied"
+                        and mission_runtime.mission.mission_mode in {"authorized_pentest", "hybrid_taskbook"}
+                        and (mission_runtime.mission.declared_scope or {}).get("targets")
                     ):
                         # 范围被拒绝时不启动任何网络命令；复用降级分支生成可审计报告，
                         # 让 Brain/Orchestrator 进入安全收尾路径。
@@ -3111,7 +3113,7 @@ async def run_mission(
                         UserMsg(
                             name="Orchestrator",
                             content=(
-                                f"授权目标：{mission.target}\n"
+                                f"授权目标：{mission_runtime.mission.target}\n"
                                 "本轮重点：执行首轮最小化侦察，确认协议、文件魔法或题型强信号。\n"
                                 "只收集决定题型和下一步所需的最少证据；取得明确证据后立即输出报告。"
                             ),
@@ -3124,14 +3126,14 @@ async def run_mission(
                     # 降级而非中止：首轮侦察超迭代只代表本轮未产出有效报告，
                     # 记录 information_gain="none" 后继续流程，信息缺口由
                     # Orchestrator 的聚焦补侦（dispatch_recon）接管补齐。
-                    mission.finish_attempt(
+                    mission_runtime.mission.finish_attempt(
                         bootstrap_attempt,
                         "failure",
                         str(exc),
                         information_gain="none",
                     )
-                    mission_runtime.store.checkpoint(mission, "bootstrap_recon_max_iters")
-                    mission.record(
+                    mission_runtime.store.checkpoint(mission_runtime.mission, "bootstrap_recon_max_iters")
+                    mission_runtime.mission.record(
                         "system",
                         "bootstrap_recon_max_iters_degraded",
                         error=str(exc),
@@ -3143,12 +3145,12 @@ async def run_mission(
                     )
                     print(f"[系统] 首轮 Recon 超迭代，已降级继续（聚焦补侦接管）：{exc}")
                 except asyncio.CancelledError:
-                    mission.finish_attempt(
+                    mission_runtime.mission.finish_attempt(
                         bootstrap_attempt,
                         "interrupted",
                         "首轮 Recon 被用户指令或停止请求中断",
                     )
-                    mission_runtime.store.checkpoint(mission, "bootstrap_recon_interrupted")
+                    mission_runtime.store.checkpoint(mission_runtime.mission, "bootstrap_recon_interrupted")
                     # cf6adcd1 复盘：操作员情报在 bootstrap 阶段到达时，此前无条件
                     # re-raise 会把任务整单取消——主循环尚未启动、无人消费该中断，
                     # api 层一律记"任务已被用户取消"。对齐 Brain 规划段的三态处理：
@@ -3162,14 +3164,14 @@ async def run_mission(
                         or steering.get("pending")
                         or ""
                     )
-                    _record_operator_intel(mission, new_intel)
+                    _record_operator_intel(mission_runtime.mission, new_intel)
                     bootstrap_report = (
                         "[Recon] 首轮侦察被操作员新情报中断。\n"
                         "本轮已完成的工具产物与证据保留；操作员情报已登记为任务事实，"
                         "行动指挥将在后续调度中直接使用。"
                     )
-                    mission.record("system", "bootstrap_recon_steering_degraded")
-                    mission_runtime.store.save(mission)
+                    mission_runtime.mission.record("system", "bootstrap_recon_steering_degraded")
+                    mission_runtime.store.save(mission_runtime.mission)
                     if event_callback is not None:
                         event_callback(
                             "message",
@@ -3186,7 +3188,7 @@ async def run_mission(
                     )
                 else:
                     category_decision, reclassification, evidence = _commit_recon_reclassification(
-                        mission,
+                        mission_runtime.mission,
                         category_decision,
                         bootstrap_report,
                         recon.name,
@@ -3196,14 +3198,14 @@ async def run_mission(
                         else "medium" if reclassification.signals
                         else "low"
                     )
-                    mission.finish_attempt(
+                    mission_runtime.mission.finish_attempt(
                         bootstrap_attempt,
                         "success",
                         bootstrap_report,
                         [evidence.id],
                         information_gain,
                     )
-                    mission_runtime.store.checkpoint(mission, "bootstrap_recon_classified")
+                    mission_runtime.store.checkpoint(mission_runtime.mission, "bootstrap_recon_classified")
                     print(
                         f"[系统] Recon 后分类: primary={category_decision.primary} "
                         f"accepted={reclassification.accepted}；{reclassification.reason}"
@@ -3215,29 +3217,29 @@ async def run_mission(
             if network_recon is None and not resume:
                 discovered_targets = _extract_declared_network_targets(bootstrap_report)
                 if discovered_targets:
-                    mission.record(
+                    mission_runtime.mission.record(
                         "Orchestrator", "network_targets_discovered",
                         targets=discovered_targets, source="artifact_triage_report",
                     )
                     declared_network_targets = sorted(set(declared_network_targets) | set(discovered_targets))
-                    mission.declared_scope = {
-                        **(mission.declared_scope or {}),
+                    mission_runtime.mission.declared_scope = {
+                        **(mission_runtime.mission.declared_scope or {}),
                         "targets": declared_network_targets,
                         "source": "taskbook_or_artifact_triage",
                     }
                     approved_targets = False
-                    if mission.mission_mode == "ctf":
+                    if mission_runtime.mission.mission_mode == "ctf":
                         approved_targets = True
-                    elif mission.mission_mode in {"authorized_pentest", "hybrid_taskbook"}:
-                        mission.scope_approval_status = "pending"
-                        mission.scope_approval_requested_at = datetime.now().astimezone().isoformat()
-                        mission_runtime.store.save(mission)
+                    elif mission_runtime.mission.mission_mode in {"authorized_pentest", "hybrid_taskbook"}:
+                        mission_runtime.mission.scope_approval_status = "pending"
+                        mission_runtime.mission.scope_approval_requested_at = datetime.now().astimezone().isoformat()
+                        mission_runtime.store.save(mission_runtime.mission)
                         dynamic_scope_result = await approval_broker.request(
                             "ArtifactTriage 在任务书/附件中发现网络目标，需要确认是否允许启动 NetworkRecon。",
                             {
                                 "approval_type": "scope",
-                                "target": mission.target,
-                                "goal": mission.goal,
+                                "target": mission_runtime.mission.target,
+                                "goal": mission_runtime.mission.goal,
                                 "scope_request": {
                                     "targets": discovered_targets,
                                     "source": "artifact_triage_report",
@@ -3246,18 +3248,18 @@ async def run_mission(
                             },
                         )
                         approved_targets = bool(dynamic_scope_result.get("approved"))
-                        mission.scope_approval_decision = str(
+                        mission_runtime.mission.scope_approval_decision = str(
                             dynamic_scope_result.get("decision") or ("批准" if approved_targets else "拒绝")
                         )
-                        mission.scope_approval_resolved_at = datetime.now().astimezone().isoformat()
-                        mission.scope_approval_status = "approved" if approved_targets else "denied"
+                        mission_runtime.mission.scope_approval_resolved_at = datetime.now().astimezone().isoformat()
+                        mission_runtime.mission.scope_approval_status = "approved" if approved_targets else "denied"
                     if approved_targets:
                         for candidate in discovered_targets:
                             candidate_spec = normalize_target(candidate)
                             if candidate_spec.host:
                                 scope_registry.add_base_target(candidate_spec.host)
-                        mission.authorized_scope = scope_registry.snapshot()
-                        mission_runtime.store.checkpoint(mission, "dynamic_network_scope_approved")
+                        mission_runtime.mission.authorized_scope = scope_registry.snapshot()
+                        mission_runtime.store.checkpoint(mission_runtime.mission, "dynamic_network_scope_approved")
                         execution_target = discovered_targets[0]
                         network_recon = create_network_recon_agent(
                             _role_model("recon"), execution_target, command_workdir, runtime.command_timeout,
@@ -3281,7 +3283,7 @@ async def run_mission(
                         print(f"[系统] 已动态挂载 NetworkRecon，目标：{execution_target}")
                     else:
                         scope_denied = True
-                        mission_runtime.store.save(mission)
+                        mission_runtime.store.save(mission_runtime.mission)
                         print("[系统] 网络目标范围未获批准，NetworkRecon 保持禁用")
 
             # 首轮 Recon 后再判断知识缺口，保证 Query 使用最终分类与真实 Facts。
@@ -3296,18 +3298,18 @@ async def run_mission(
             # 设计要点：Brain 只能「建议」修正题型（proposed_category + reason），
             # 最终修正需由 Orchestrator 审批，防止单一 Agent 越权篡改任务类型。
             plan_prompt = (
-                f"授权目标：{mission.target}\n"
-                f"任务目标：{mission.goal}\n\n"
-                f"任务模式：{mission.mission_mode}\n"
-                f"声明范围：{json.dumps(mission.declared_scope, ensure_ascii=False)}\n"
-                f"有效范围：{json.dumps(mission.authorized_scope, ensure_ascii=False)}\n"
+                f"授权目标：{mission_runtime.mission.target}\n"
+                f"任务目标：{mission_runtime.mission.goal}\n\n"
+                f"任务模式：{mission_runtime.mission.mission_mode}\n"
+                f"声明范围：{json.dumps(mission_runtime.mission.declared_scope, ensure_ascii=False)}\n"
+                f"有效范围：{json.dumps(mission_runtime.mission.authorized_scope, ensure_ascii=False)}\n"
                 f"能力预检：{json.dumps(capability_preflight, ensure_ascii=False)}\n\n"
                 f"## 题型分析（系统最终分类）\n"
                 f"目标类型：{target_spec.kind}\n"
                 f"当前题型：{category_decision.primary}\n"
                 f"置信度：{category_decision.confidence:.0%}\n"
                 f"证据：{'; '.join(category_decision.evidence)}\n"
-                f"结构化 Facts：{'; '.join(item.content for item in mission.facts[-8:]) or '暂无'}\n"
+                f"结构化 Facts：{'; '.join(item.content for item in mission_runtime.mission.facts[-8:]) or '暂无'}\n"
             )
             if declared_network_targets:
                 plan_prompt += (
@@ -3340,7 +3342,7 @@ async def run_mission(
                     "不得直接当作已验证事实）\n"
                     f"{experience_hint}\n"
                 )
-                mission.record("Brain", "experience_injected", source="agentic_memory")
+                mission_runtime.mission.record("Brain", "experience_injected", source="agentic_memory")
             plan_prompt += (
                 "\n你的任务：\n"
                 "基于上述事实制定可审计的阶段计划。\n"
@@ -3366,17 +3368,17 @@ async def run_mission(
                     plan_text = plan_result.get_text_content() or ""
                     break
                 except AgentMaxIterationsError:
-                    if not mission.plan_items:
+                    if not mission_runtime.mission.plan_items:
                         raise
                     # Qwen 在系统已登记降级计划后仍可能继续空调用。计划本身已
                     # 持久化且不包含任何攻击动作，可以安全进入 Recon。
                     plan_text = "模型未能输出计划正文，已使用系统登记的保守阶段计划。"
-                    mission.record(
+                    mission_runtime.mission.record(
                         "system",
                         "brain_max_iters_after_plan_fallback",
                         provider=provider,
                     )
-                    mission_runtime.store.save(mission)
+                    mission_runtime.store.save(mission_runtime.mission)
                     break
                 except asyncio.CancelledError:
                     if steering.get("cancel_requested"):
@@ -3397,57 +3399,57 @@ async def run_mission(
                             event_type="agent_acknowledged",
                         )
             # 保存计划文本（无输出时回退到内置四阶段计划）
-            mission.plan = plan_text or "使用内置四阶段计划"
-            category_decision = _review_brain_category(mission, category_decision, mission.plan)
-            mission_runtime.store.save(mission)
+            mission_runtime.mission.plan = plan_text or "使用内置四阶段计划"
+            category_decision = _review_brain_category(mission_runtime.mission, category_decision, mission_runtime.mission.plan)
+            mission_runtime.store.save(mission_runtime.mission)
             phase_experts, expert_section = build_expert_assignments(
                 category_decision.primary,
                 target_spec.kind,
-                mission.plan,
+                mission_runtime.mission.plan,
                 recon.name,
             )
-            mission.plan = f"{mission.plan.rstrip()}\n\n{expert_section}"
-            for item in mission.plan_items:
+            mission_runtime.mission.plan = f"{mission_runtime.mission.plan.rstrip()}\n\n{expert_section}"
+            for item in mission_runtime.mission.plan_items:
                 item["expert"] = phase_experts.get(
                     str(item.get("phase") or ""),
                     "Alex - 行动指挥专家",
                 )
-            mission.title = prefix_session_title(
-                mission.session_id,
+            mission_runtime.mission.title = prefix_session_title(
+                mission_runtime.mission.session_id,
                 build_mission_title(
                     category_decision.primary,
                     target_spec.kind,
-                    mission.goal,
-                    mission.plan,
+                    mission_runtime.mission.goal,
+                    mission_runtime.mission.plan,
                 ),
             )
-            mission.record("Brain", "plan_created", plan_items_count=len(mission.plan_items))
-            mission.record("Brain", "session_title_created", title=mission.title)
+            mission_runtime.mission.record("Brain", "plan_created", plan_items_count=len(mission_runtime.mission.plan_items))
+            mission_runtime.mission.record("Brain", "session_title_created", title=mission_runtime.mission.title)
             if event_callback is not None:
-                event_callback("session_title", title=mission.title, agent="Brain")
+                event_callback("session_title", title=mission_runtime.mission.title, agent="Brain")
                 event_callback("message", content=expert_section, agent=brain.name)
-                push_plan_update(mission, event_callback)
+                push_plan_update(mission_runtime.mission, event_callback)
             # Brain 完成作战计划后再启用专家名册；后续角色首次调用时加入专家团。
             expert_roster_token = bind_expert_roster()
             # 状态机保持合法迁移；首轮 Recon 已在规划前完成，因此随即进入 ANALYSIS，
             # Orchestrator 只有在信息不足时才再次派遣 Recon。
-            if mission.mission_mode == "incident_response":
-                mission.transition(Phase.IR_IDENTIFICATION, "应急响应：进入研判定位阶段")
+            if mission_runtime.mission.mission_mode == "incident_response":
+                mission_runtime.mission.transition(Phase.IR_IDENTIFICATION, "应急响应：进入研判定位阶段")
             else:
-                mission.transition(Phase.RECON, "战略计划已制定")
-                if mission.findings:
-                    mission.transition(Phase.ANALYSIS, "首轮 Recon 证据与二次分类已完成")
-            mission_runtime.store.save(mission)  # 每步都持久化，保证崩溃可恢复
+                mission_runtime.mission.transition(Phase.RECON, "战略计划已制定")
+                if mission_runtime.mission.findings:
+                    mission_runtime.mission.transition(Phase.ANALYSIS, "首轮 Recon 证据与二次分类已完成")
+            mission_runtime.store.save(mission_runtime.mission)  # 每步都持久化，保证崩溃可恢复
             _push_target_info()   # 首次推送靶机信息
-            print(f"[Brain] 作战计划\n{mission.plan}\n")
+            print(f"[Brain] 作战计划\n{mission_runtime.mission.plan}\n")
 
         # ── 8. 专家按需加载 ──
         # Orchestrator 的 dispatch_* 接口保持不变；真实 Attack/Reserve/ScopeAuditor
         # 只在首次被派遣时构造。未使用的专家不会加载 Skill、MCP 或 Tool schema。
         capability_context = "\n".join([
-            mission.goal[:1500],
-            mission.plan[:5000],
-            *[item.content[:500] for item in mission.facts[-8:]],
+            mission_runtime.mission.goal[:1500],
+            mission_runtime.mission.plan[:5000],
+            *[item.content[:500] for item in mission_runtime.mission.facts[-8:]],
         ])
 
         def _current_attack_capability_context() -> str:
@@ -3458,27 +3460,27 @@ async def run_mission(
             count = int(20 * max(1.0, min(2.0, scale)))
             short_count = int(12 * max(1.0, min(2.0, scale)))
             return "\n".join([
-                mission.goal[:int(1500 * scale)],
-                mission.plan[:int(5000 * scale)],
-                *[item.content[:chars] for item in mission.facts[-count:]],
+                mission_runtime.mission.goal[:int(1500 * scale)],
+                mission_runtime.mission.plan[:int(5000 * scale)],
+                *[item.content[:chars] for item in mission_runtime.mission.facts[-count:]],
                 # EvidenceRecord 保存的是摘要字段；这里在 Attack 懒加载前汇总
                 # 最新证据，不能按 FactRecord 的 content 字段读取。
-                *[str(item.summary or "")[:chars] for item in mission.evidence_records[-count:]],
-                *[str(item.get("report") or "")[:chars] for item in mission.findings[-short_count:]],
-                *[str(item.get("report") or "")[:chars] for item in mission.attack_chain[-short_count:]],
+                *[str(item.summary or "")[:chars] for item in mission_runtime.mission.evidence_records[-count:]],
+                *[str(item.get("report") or "")[:chars] for item in mission_runtime.mission.findings[-short_count:]],
+                *[str(item.get("report") or "")[:chars] for item in mission_runtime.mission.attack_chain[-short_count:]],
             ])
 
         async def _load_attack_agent():
-            mission.record(
+            mission_runtime.mission.record(
                 "system", "agent_capability_loaded",
-                role="attack", category=(mission.category_decision or {}).get("primary"),
+                role="attack", category=(mission_runtime.mission.category_decision or {}).get("primary"),
             )
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
             current_capability_context = _current_attack_capability_context()
             # Metasploit 按任务路由暴露：授权渗透/混合任务书模式，或
             # 目标/计划/事实中存在明确 CVE 编号（利用证据）时才开放。
             framework_allowed = (
-                getattr(mission, "mission_mode", "")
+                getattr(mission_runtime.mission, "mission_mode", "")
                 in {"authorized_pentest", "hybrid_taskbook"}
                 or bool(re.search(r"CVE-\d{4}-\d+", current_capability_context))
             )
@@ -3488,16 +3490,16 @@ async def run_mission(
                 execution_target,
                 project_dir,
                 runtime.command_timeout,
-                category_decision=mission.category_decision,
+                category_decision=mission_runtime.mission.category_decision,
                 scope_registry=scope_registry,
                 max_iters=_max_react_iters(
-                    target_spec.kind, "attack", complexity, len(mission.plan_items),
+                    target_spec.kind, "attack", complexity, len(mission_runtime.mission.plan_items),
                     thinking=model_ver,
                 ),
                 # Attack 使用 MissionState 中共享的有界 Knowledge Context；
                 # 新知识缺口由 Orchestrator 调度前的 provider 按状态指纹刷新。
                 rag_middleware=None,
-                expert_context=mission.plan[:_win_chars("attack", 2000)],
+                expert_context=mission_runtime.mission.plan[:_win_chars("attack", 2000)],
                 event_callback=event_callback,
                 offloader=mission_runtime.workspace,
                 context_config=_role_context("attack"),
@@ -3506,7 +3508,7 @@ async def run_mission(
                     if use_v2_workspace else None
                 ),
                 artifact_root=ws_root,
-                exploitation_approved=lambda: mission.exploitation_approved,
+                exploitation_approved=lambda: mission_runtime.mission.exploitation_approved,
                 vision_model=vision_model,
                 vision_roots=vision_roots,
                 forensic_roots=vision_roots,
@@ -3514,16 +3516,16 @@ async def run_mission(
                 capability_context=current_capability_context,
                 enable_framework=framework_allowed,
                 command_workdir=command_workdir,
-                mission=mission,
+                mission=mission_runtime.mission,
                 store=mission_runtime.store,
                 analysis_lock=analysis_lock,
             )
 
         attack = LazyAgent(
             attack_expert_name(
-                str((mission.category_decision or {}).get("primary") or "unknown"),
+                str((mission_runtime.mission.category_decision or {}).get("primary") or "unknown"),
                 target_spec.kind,
-                mission.plan[:_win_chars("attack", 2000)],
+                mission_runtime.mission.plan[:_win_chars("attack", 2000)],
             ),
             _load_attack_agent,
         )
@@ -3542,24 +3544,24 @@ async def run_mission(
             previous_agent = await attack.reset(name=replacement_name)
             if previous_agent is not None:
                 await close_attack_agent(previous_agent)
-            mission.title = build_mission_title(
+            mission_runtime.mission.title = build_mission_title(
                 current,
                 target_spec.kind,
-                mission.goal,
-                "\n".join(str(item.content) for item in mission.facts[-8:]),
+                mission_runtime.mission.goal,
+                "\n".join(str(item.content) for item in mission_runtime.mission.facts[-8:]),
             )
-            mission.record(
+            mission_runtime.mission.record(
                 "system", "attack_agent_reconfigured_for_category",
                 previous=previous, current=current, agent=replacement_name,
                 reason=reason,
             )
-            mission.record(
+            mission_runtime.mission.record(
                 "system", "session_title_category_reclassified",
-                previous=previous, current=current, title=mission.title,
+                previous=previous, current=current, title=mission_runtime.mission.title,
             )
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
             if event_callback is not None:
-                event_callback("session_title", title=mission.title, agent="system")
+                event_callback("session_title", title=mission_runtime.mission.title, agent="system")
                 event_callback(
                     "message",
                     agent="system",
@@ -3574,21 +3576,21 @@ async def run_mission(
         ))
 
         async def _load_reverse_agent():
-            mission.record(
+            mission_runtime.mission.record(
                 "system", "agent_capability_loaded",
                 role="reserve", gdb=dynamic_debug_needed,
             )
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
             return await create_reverse_agent(
                 _role_model("reserve"),
                 analysis,
-                mission.target,
+                mission_runtime.mission.target,
                 project_dir,
                 runtime.command_timeout,
-                category_decision=mission.category_decision,
+                category_decision=mission_runtime.mission.category_decision,
                 scope_registry=scope_registry,
                 max_iters=_max_react_iters(
-                    target_spec.kind, "reserve", complexity, len(mission.plan_items),
+                    target_spec.kind, "reserve", complexity, len(mission_runtime.mission.plan_items),
                     thinking=model_ver,
                 ),
                 event_callback=event_callback,
@@ -3603,7 +3605,7 @@ async def run_mission(
                 vision_roots=vision_roots,
                 enable_gdb=dynamic_debug_needed,
                 command_workdir=command_workdir,
-                mission=mission,
+                mission=mission_runtime.mission,
                 store=mission_runtime.store,
                 analysis_lock=analysis_lock,
             )
@@ -3693,7 +3695,7 @@ async def run_mission(
                     "hunt": hunt,
                     "detect": detect,
                 },
-                mission=mission,
+                mission=mission_runtime.mission,
                 store=mission_runtime.store,
                 event_callback=event_callback,
                 target=execution_target,
@@ -3726,7 +3728,7 @@ async def run_mission(
                 recon_agent=recon,
                 attack_agent=attack,
                 reserve_agent=reserve,
-                mission=mission,
+                mission=mission_runtime.mission,
                 store=mission_runtime.store,
                 event_callback=event_callback,
                 approval_callback=approval_broker.request,
@@ -3755,7 +3757,7 @@ async def run_mission(
                 extra_experts={"hunt": hunt, "detect": detect},
                 verification_runner=(
                     lambda command: run_verification_command(
-                        command, mission.target, registry=scope_registry, timeout=45)
+                        command, mission_runtime.mission.target, registry=scope_registry, timeout=45)
                 ),
                 workspace_root=str(ws_root) if use_v2_workspace else None,
         )
@@ -3765,7 +3767,7 @@ async def run_mission(
         # 结构化计划清单文本（Orchestrator 需要知道条目 id 才能用 UpdatePlan 等工具维护）
         plan_items_text = "\n".join(
             f"  {item['id']} [{item['phase']}] {item['content']}"
-            for item in mission.plan_items
+            for item in mission_runtime.mission.plan_items
         ) or "  （Brain 未登记结构化计划，可用 AddPlan 自行建立清单）"
         orch_context = ""
         if initial_context:
@@ -3777,17 +3779,17 @@ async def run_mission(
                 "（避开失败路径、复用已确认通道）；若前次已取得可利用通道"
                 "（如已确认的 RCE/文件读取），应直接复用并精简命令。"
             )
-            mission.record("system", "context_injected", source="rerun")
-        if mission.knowledge_context.get("context"):
+            mission_runtime.mission.record("system", "context_injected", source="rerun")
+        if mission_runtime.mission.knowledge_context.get("context"):
             print(
                 "[RAG] 是否复用已有 Knowledge Context=是，"
                 "是否进入 Context=是，注入到=Orchestrator"
             )
-            mission.record(
+            mission_runtime.mission.record(
                 "system", "rag_context_injected",
                 consumer="Orchestrator", cache_hit=True,
             )
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
         # ── Orchestrator 主循环（steering 由 dispatcher 层 + 此处兜底处理） ──
         mode_policy = {
             "ctf": "CTF 模式：题目附件/目标即固定授权范围，不得调用 request_scope_expansion，也不等待范围审批。",
@@ -3795,7 +3797,7 @@ async def run_mission(
             "authorized_pentest": "授权渗透模式：按信息收集→漏洞分析→审批后最小化验证→后渗透评估（当前权限确认/提权路径验证/横向与数据可达性证明，仅证明可达不外带数据）→定级与修复建议的主线推进；网络侦察前必须确认任务书声明范围，新增目标必须先通过独立范围审批再调用 request_scope_expansion；收尾 success 判据=已验证漏洞与评估结论，不以获取 Flag 为唯一标准。",
             "hybrid_taskbook": "混合任务书模式：本地附件分析可先行；涉及任务书声明的网络目标须先通过独立范围审批，新增目标仍需再次审批；网络主线同样按渗透评估流程推进，收尾判据同授权渗透模式。",
             "mlps": "等保测评模式：以授权测评对象清单为边界执行只读基线核查（身份鉴别/访问控制/安全审计/入侵防范等测评单元），逐项判定符合程度；不修改被测系统配置，处置建议仅供整改参考；测绘发现自动登记资产台账（auto_scope_expand 开启时私网新主机自动入授权范围）；收尾判据=测评单元判定覆盖与明确测评结论。",
-        }.get(mission.mission_mode, "按当前任务声明范围执行，任何新增网络目标均不得默认视为已授权。")
+        }.get(mission_runtime.mission.mission_mode, "按当前任务声明范围执行，任何新增网络目标均不得默认视为已授权。")
         # 经验注入（记忆闭环）：fast 模式不走 Brain，此前完全无历史经验
         # 可参考；这里把脱敏经验提示并入首条指令（standard 由 Brain 注入）
         experience_hint = get_experience_hint()
@@ -3803,13 +3805,13 @@ async def run_mission(
             if experience_hint:
                 experience_hint = f"\n\n{experience_hint}\n（以上为脱敏历史经验，仅供方向参考，须以当前证据验证）"
             orch_content = (
-                f"快速模式执行以下已授权任务。\n任务模式：{mission.mission_mode}\n"
-                f"目标：{mission.target}\n目标要求：{mission.goal}\n"
+                f"快速模式执行以下已授权任务。\n任务模式：{mission_runtime.mission.mission_mode}\n"
+                f"目标：{mission_runtime.mission.target}\n目标要求：{mission_runtime.mission.goal}\n"
                 f"模式约束：{mode_policy}\n"
                 f"初始题型：{category_decision.primary}"
                 f"（置信度 {category_decision.confidence:.0%}，仅供参考，可随时换专家）\n"
                 f"分层决策上下文：\n"
-                f"{json.dumps(mission.context_layers(limit=6), ensure_ascii=False)}\n"
+                f"{json.dumps(mission_runtime.mission.context_layers(limit=6), ensure_ascii=False)}\n"
                 "速度优先：立即 spawn_expert 派出对口专家解题；专家报告就是结论。"
                 "拿到 flag 立即 fast_complete_mission 收尾（绑定了平台时优先 submit_flag）。"
                 f"{experience_hint}{orch_context}"
@@ -3820,14 +3822,14 @@ async def run_mission(
             # context_layers(8)→(4)（working 层明细可经 view_mission_state
             # 按需读，一次工具往返换 ~20k 常驻 token）。
             orch_content = (
-                f"执行以下已授权任务。\n任务模式：{mission.mission_mode}\n目标：{mission.target}\n目标要求：{mission.goal}\n"
+                f"执行以下已授权任务。\n任务模式：{mission_runtime.mission.mission_mode}\n目标：{mission_runtime.mission.target}\n目标要求：{mission_runtime.mission.goal}\n"
                 f"模式约束：{mode_policy}\n"
-                f"声明范围：{json.dumps(mission.declared_scope, ensure_ascii=False)}\n"
-                f"有效范围：{json.dumps(mission.authorized_scope, ensure_ascii=False)}\n\n"
-                f"Brain 计划摘要：\n{mission.plan[:6000]}\n\n"
+                f"声明范围：{json.dumps(mission_runtime.mission.declared_scope, ensure_ascii=False)}\n"
+                f"有效范围：{json.dumps(mission_runtime.mission.authorized_scope, ensure_ascii=False)}\n\n"
+                f"Brain 计划摘要：\n{mission_runtime.mission.plan[:6000]}\n\n"
                 f"结构化计划清单（执行中用 UpdatePlan/AddPlan/DeletePlan/ListPlan 维护）：\n{plan_items_text}\n\n"
                 f"分层决策上下文（精简视图，需要完整明细时调用 view_mission_state）：\n"
-                f"{json.dumps(mission.context_layers(limit=4), ensure_ascii=False)}\n"
+                f"{json.dumps(mission_runtime.mission.context_layers(limit=4), ensure_ascii=False)}\n"
                 "首轮 Recon 与题型确认已经完成；只有存在明确证据缺口时才补充侦察，"
                 "否则直接基于 Facts/Evidence 推进。对待验证判断先登记 Hypothesis 并在"
                 "dispatch 时关联其 ID；遇到 Failed Path 按 resolution 执行 Retry/Fallback/停止路径。"
@@ -3845,17 +3847,17 @@ async def run_mission(
             )
         # 迁移护栏：prepare 结束时校验 runtime 与局部变量是否仍指向同一批对象。
         # 分叉说明某处赋了新对象，后续读写会落在不同实例上——记审计而非抛错，
-        # 让问题可见但不制造新的故障点。workspace/store 已全量改读 runtime，
-        # 无局部变量可对（对 runtime 自比是同义反复），故只校验尚未迁移的字段。
+        # 让问题可见但不制造新的故障点。mission/store/workspace 已全量改读
+        # runtime，无局部变量可对（对 runtime 自比是同义反复），此处只剩
+        # scope_registry 尚未迁移、仍有局部变量可比。
         from core.session_runner import verify_bindings as _verify_bindings
 
         _drift = _verify_bindings(
             mission_runtime,
-            mission=mission,
             scope_registry=scope_registry,
         )
         if not all(_drift.values()):
-            mission.record(
+            mission_runtime.mission.record(
                 "system", "runtime_binding_drift",
                 fields=[name for name, ok in _drift.items() if not ok],
             )
@@ -3894,9 +3896,9 @@ async def run_mission(
             nonlocal _digest_state
             try:
                 covered = max(
-                    mission.facts_digest_upto, len(mission.facts) - 8,
+                    mission_runtime.mission.facts_digest_upto, len(mission_runtime.mission.facts) - 8,
                 )
-                segment = mission.facts[mission.facts_digest_upto:covered]
+                segment = mission_runtime.mission.facts[mission_runtime.mission.facts_digest_upto:covered]
                 if not segment:
                     return
                 lines = "\n".join(
@@ -3923,25 +3925,25 @@ async def run_mission(
                 text = str(
                     getattr(result, "get_text_content", lambda: "")() or "",
                 ).strip() or "（摘要生成失败，条目原样保留）"
-                mission.facts_digest = (
-                    (mission.facts_digest + "\n" + text).strip()[:4000]
+                mission_runtime.mission.facts_digest = (
+                    (mission_runtime.mission.facts_digest + "\n" + text).strip()[:4000]
                 )
-                mission.facts_digest_upto = covered
-                mission.record(
+                mission_runtime.mission.facts_digest_upto = covered
+                mission_runtime.mission.record(
                     "system", "facts_cold_digest",
-                    covered=covered, total=len(mission.facts),
+                    covered=covered, total=len(mission_runtime.mission.facts),
                 )
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
                 print(
-                    f"[系统] 冷事实摘要已更新：覆盖 {covered}/{len(mission.facts)} 条"
+                    f"[系统] 冷事实摘要已更新：覆盖 {covered}/{len(mission_runtime.mission.facts)} 条"
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - 摘要失败不影响主任务
-                mission.record(
+                mission_runtime.mission.record(
                     "system", "facts_digest_failed", error=str(exc)[:200],
                 )
-                mission_runtime.store.save(mission)
+                mission_runtime.store.save(mission_runtime.mission)
                 logger.warning("冷事实摘要失败（下轮重试）: %s", exc)
             finally:
                 _digest_state["inflight"] = False
@@ -3960,9 +3962,9 @@ async def run_mission(
                     main_agent.react_config.max_iters = _CONTINUATION_CAP
                 # T2 资产图驱动调度（ARTEX 移植）：台账水位增量注入下一轮
                 # orch_content——追加式，不新增重开轮（与 O12/nudge 预算正交）。
-                new_assets = mission.assets[_asset_mark:]
+                new_assets = mission_runtime.mission.assets[_asset_mark:]
                 if new_assets:
-                    _asset_mark = len(mission.assets)
+                    _asset_mark = len(mission_runtime.mission.assets)
                     asset_lines = "\n".join(
                         f"- {item.host}" + (f":{item.port}" if item.port else "")
                         + (f"（{item.service}）" if item.service else "")
@@ -3979,7 +3981,7 @@ async def run_mission(
                 # 完成后下一轮 context_layers 自动携带 digest）
                 if (
                     not _digest_state["inflight"]
-                    and len(mission.facts) - mission.facts_digest_upto
+                    and len(mission_runtime.mission.facts) - mission_runtime.mission.facts_digest_upto
                     >= _FACTS_COLD_THRESHOLD
                     and time.monotonic() - _digest_state["last"]
                     >= _DIGEST_MIN_INTERVAL
@@ -4009,12 +4011,12 @@ async def run_mission(
                     if _changed:
                         budget_downgraded = True
                         _total = get_session_token_total(session_id or mission_id)
-                        mission.record("system", "thinking_intensity_downgraded", **{
+                        mission_runtime.mission.record("system", "thinking_intensity_downgraded", **{
                             "budget": token_soft_budget,
                             "total_tokens": _total,
                             "changes": _changed,
                         })
-                        mission_runtime.store.save(mission)
+                        mission_runtime.store.save(mission_runtime.mission)
                         print(
                             f"[系统] ⚠ Token 软预算 {token_soft_budget} 已达上限"
                             f"（累计 {_total}），思考强度降档继续："
@@ -4098,9 +4100,9 @@ async def run_mission(
                     ready = list((bg or {}).get("ready") or [])
                     if ready:
                         bg["ready"] = []
-                        mission.record("system", "pending_reports_force_collected",
+                        mission_runtime.mission.record("system", "pending_reports_force_collected",
                                        count=len(ready))
-                        mission_runtime.store.save(mission)
+                        mission_runtime.store.save(mission_runtime.mission)
                         chunks = "\n\n".join(
                             f"===== [{item.get('role')}] {item.get('objective')} =====\n"
                             + str(item.get("report", ""))[:1400]
@@ -4119,34 +4121,34 @@ async def run_mission(
                 # pending 项合法置 skipped，带着 pending 如实收尾是合法路径。
                 if (
                     stalled_nudge_budget > 0
-                    and mission.phase not in {Phase.COMPLETED, Phase.FAILED}
+                    and mission_runtime.mission.phase not in {Phase.COMPLETED, Phase.FAILED}
                     and (
-                        mission.exploitation_approved
+                        mission_runtime.mission.exploitation_approved
                         or any(
                             item.get("status") == "in_progress"
-                            for item in mission.plan_items
+                            for item in mission_runtime.mission.plan_items
                         )
                     )
                 ):
                     stalled_nudge_budget -= 1
                     cap_next_reply = True
-                    mission.record(
+                    mission_runtime.mission.record(
                         "system",
                         "orchestrator_stalled_nudge",
                         remaining_budget=stalled_nudge_budget,
                     )
-                    mission_runtime.store.save(mission)
+                    mission_runtime.store.save(mission_runtime.mission)
                     approved_hint = (
                         (
                             "利用已获批准（exploitation_approved=True），"
-                            f"已选定方案：{(mission.approved_attack_plan or {}).get('selected', {}).get('title', '')}。"
+                            f"已选定方案：{(mission_runtime.mission.approved_attack_plan or {}).get('selected', {}).get('title', '')}。"
                             "请立即执行该方案。"
                             if run_mode == "fast"
                             else "人工批准已生效（exploitation_approved=True），"
-                            f"已选定方案：{(mission.approved_attack_plan or {}).get('selected', {}).get('title', '')}。"
+                            f"已选定方案：{(mission_runtime.mission.approved_attack_plan or {}).get('selected', {}).get('title', '')}。"
                             "请立即调用 dispatch_attack 执行该方案。"
                         )
-                        if mission.exploitation_approved
+                        if mission_runtime.mission.exploitation_approved
                         else "当前仍存在未完成的工作。"
                     )
                     orch_content = (
@@ -4165,12 +4167,12 @@ async def run_mission(
                 # 全新迭代预算；这是停摆与强制收敛之间最后的软性挽救。
                 if (
                     final_continuation_budget > 0
-                    and mission.phase not in {Phase.COMPLETED, Phase.FAILED}
+                    and mission_runtime.mission.phase not in {Phase.COMPLETED, Phase.FAILED}
                     and (
-                        mission.exploitation_approved
+                        mission_runtime.mission.exploitation_approved
                         or any(
                             item.get("status") == "in_progress"
-                            for item in mission.plan_items
+                            for item in mission_runtime.mission.plan_items
                         )
                     )
                 ):
@@ -4178,30 +4180,30 @@ async def run_mission(
                     cap_next_reply = True
                     unresolved = [
                         f"{item.get('id')}({item.get('status')}): {str(item.get('content') or '')[:80]}"
-                        for item in mission.plan_items
+                        for item in mission_runtime.mission.plan_items
                         if item.get("status") in {"pending", "in_progress"}
                     ]
                     recent_attempts = [
                         f"{a.id}/{a.action_type}={a.status}/gain={getattr(a, 'information_gain', '?')}"
-                        for a in mission.attempts[-3:]
+                        for a in mission_runtime.mission.attempts[-3:]
                     ]
                     rejected = sum(
-                        1 for fp in mission.failed_paths
+                        1 for fp in mission_runtime.mission.failed_paths
                         if getattr(fp, "failure_type", "") == "method"
                     )
-                    mission.record(
+                    mission_runtime.mission.record(
                         "system",
                         "orchestrator_final_continuation",
                         unresolved_plan_items=[u.split(":", 1)[0] for u in unresolved],
                     )
-                    mission_runtime.store.save(mission)
+                    mission_runtime.store.save(mission_runtime.mission)
                     orch_content = (
                         "[系统·终局续跑] 这是你最后一批推理轮次（nudge 预算已耗尽）。"
                         "当前任务状态摘要：\n"
-                        f"- 阶段：{mission.phase.value}\n"
+                        f"- 阶段：{mission_runtime.mission.phase.value}\n"
                         f"- 未决计划项：{'；'.join(unresolved) or '无'}\n"
                         f"- 最近尝试：{'；'.join(recent_attempts) or '无'}\n"
-                        f"- 已累计失败路径：{len(mission.failed_paths)} 条（方法性失败 {rejected} 条）\n"
+                        f"- 已累计失败路径：{len(mission_runtime.mission.failed_paths)} 条（方法性失败 {rejected} 条）\n"
                         "基于以上状态立即行动，二选一，禁止纯文本结束：\n"
                         f"1) 调用工具推进最优先的工作（{dispatch_hint}，禁止重复已失败路径）；\n"
                         "2) 任务确实无法继续时如实收尾。\n"
@@ -4214,15 +4216,15 @@ async def run_mission(
                 # （只要求输出决策或收尾）；再超才确定性收敛 FAILED。
                 if (
                     max_iters_continuation_budget > 0
-                    and mission.phase not in {Phase.COMPLETED, Phase.FAILED}
+                    and mission_runtime.mission.phase not in {Phase.COMPLETED, Phase.FAILED}
                 ):
                     max_iters_continuation_budget -= 1
-                    mission.record(
+                    mission_runtime.mission.record(
                         "system",
                         "orchestrator_max_iters_continuation",
                         error=str(exc),
                     )
-                    mission_runtime.store.save(mission)
+                    mission_runtime.store.save(mission_runtime.mission)
                     cap_next_reply = True
                     orch_content = (
                         f"[系统] 你已达到最大推理迭代次数（{exc}），本轮补发最后一批"
@@ -4233,8 +4235,8 @@ async def run_mission(
                         "本轮之后若仍未到终态，系统将强制把任务收敛为失败。"
                     )
                     continue
-                mission.record("system", "orchestrator_max_iters_exceeded", error=str(exc))
-                if mission.phase not in {Phase.COMPLETED, Phase.FAILED}:
+                mission_runtime.mission.record("system", "orchestrator_max_iters_exceeded", error=str(exc))
+                if mission_runtime.mission.phase not in {Phase.COMPLETED, Phase.FAILED}:
                     # 收割等待（20261115 复盘）：fast 模式下指挥官死于 max_iters
                     # 时，后台专家可能仍在工作（失败会话里 Victor 仅干了 1 分
                     # 51 秒即被 mission_end 连人带任务杀掉）。有后台任务在跑时
@@ -4257,7 +4259,7 @@ async def run_mission(
                             if bg.get("ready"):
                                 collected = list(bg["ready"])
                                 bg["ready"] = []
-                                mission.record(
+                                mission_runtime.mission.record(
                                     "system", "background_reports_harvested",
                                     count=len(collected),
                                 )
@@ -4271,17 +4273,17 @@ async def run_mission(
                                         ),
                                         agent="system",
                                     )
-                                mission_runtime.store.save(mission)
+                                mission_runtime.store.save(mission_runtime.mission)
                                 print(
                                     f"[系统] 已收割 {len(collected)} 份后台专家报告"
                                     "（指挥官超迭代死亡，成果保留进会话记录）"
                                 )
-                    mission.finalize_as_failed(
-                        f"Orchestrator 在 {mission.phase.value} 阶段达到最大迭代次数，"
+                    mission_runtime.mission.finalize_as_failed(
+                        f"Orchestrator 在 {mission_runtime.mission.phase.value} 阶段达到最大迭代次数，"
                         f"未能完成任务。原因：{exc}"
                     )
-                    mission_runtime.store.save(mission)
-                    push_plan_update(mission, event_callback)
+                    mission_runtime.store.save(mission_runtime.mission)
+                    push_plan_update(mission_runtime.mission, event_callback)
                 print(f"[系统] Orchestrator 超迭代，任务已收敛为失败：{exc}")
                 final_result = None
                 break
@@ -4319,43 +4321,43 @@ async def run_mission(
         # 升级阶梯（nudge ×2 → 终局续跑 ×1）全部耗尽后仍未收敛时，
         # 确定性兜底收敛为 FAILED——未竟计划项置终态、生成最终标题，
         # 杜绝 c5ca9b2b 式的"悬空 analysis 阶段 + success=None"无声搁浅。
-        if mission.phase not in {Phase.COMPLETED, Phase.FAILED}:
+        if mission_runtime.mission.phase not in {Phase.COMPLETED, Phase.FAILED}:
             pending_items = [
                 item.get("id")
-                for item in mission.plan_items
+                for item in mission_runtime.mission.plan_items
                 if item.get("status") in {"in_progress", "pending"}
             ]
-            mission.record(
+            mission_runtime.mission.record(
                 "system",
                 "orchestrator_stopped_without_terminal_state",
                 unresolved_plan_items=pending_items,
             )
-            mission_runtime.store.save(mission)
-            mission.finalize_as_failed(
-                f"Orchestrator 在 {mission.phase.value} 阶段停止且未调用 "
+            mission_runtime.store.save(mission_runtime.mission)
+            mission_runtime.mission.finalize_as_failed(
+                f"Orchestrator 在 {mission_runtime.mission.phase.value} 阶段停止且未调用 "
                 "complete_mission（含终局续跑轮），系统已强制收敛为失败；"
                 "可结合审计链与工具产物恢复现场。"
             )
-            mission_runtime.store.save(mission)
-            push_plan_update(mission, event_callback)
-            mission.title = build_final_mission_title(mission)
-            mission.record("system", "session_title_finalized", title=mission.title)
-            mission_runtime.store.save(mission)
+            mission_runtime.store.save(mission_runtime.mission)
+            push_plan_update(mission_runtime.mission, event_callback)
+            mission_runtime.mission.title = build_final_mission_title(mission_runtime.mission)
+            mission_runtime.mission.record("system", "session_title_finalized", title=mission_runtime.mission.title)
+            mission_runtime.store.save(mission_runtime.mission)
             if event_callback is not None:
-                event_callback("session_title", title=mission.title, agent="system")
+                event_callback("session_title", title=mission_runtime.mission.title, agent="system")
             print(
-                f"[系统] 本轮在 {mission.phase.value} 阶段停止且无显式收尾，"
+                f"[系统] 本轮在 {mission_runtime.mission.phase.value} 阶段停止且无显式收尾，"
                 "任务已强制收敛为失败（审计事件 mission_force_failed）。"
             )
         else:
-            mission.title = build_final_mission_title(mission)
-            mission.record("system", "session_title_finalized", title=mission.title)
-            mission_runtime.store.save(mission)
+            mission_runtime.mission.title = build_final_mission_title(mission_runtime.mission)
+            mission_runtime.mission.record("system", "session_title_finalized", title=mission_runtime.mission.title)
+            mission_runtime.store.save(mission_runtime.mission)
             if event_callback is not None:
-                event_callback("session_title", title=mission.title, agent="system")
-            print(f"[系统] 任务结束: success={mission.success}, flag={mission.flag or '未发现'}")
-            if mission.flag and event_callback:
-                event_callback("flag_found", flag=mission.flag)
+                event_callback("session_title", title=mission_runtime.mission.title, agent="system")
+            print(f"[系统] 任务结束: success={mission_runtime.mission.success}, flag={mission_runtime.mission.flag or '未发现'}")
+            if mission_runtime.mission.flag and event_callback:
+                event_callback("flag_found", flag=mission_runtime.mission.flag)
         _push_target_info()
         # ── 记忆闭环：任务归档卡片即时回流 RAG（best-effort，不阻塞收尾）──
         # 归档目录只在服务启动/手动 API 时 sync，任务结束的教训卡片此前要等
@@ -4370,14 +4372,14 @@ async def run_mission(
         # 主任务结论（成功/失败已由 Orchestrator 确定并持久化）。失败路径
         # （模型护栏异常/未预期异常）同样先出报告再报失败，见 _finalize_summary_report。
         await _finalize_summary_report(
-            mission,
+            mission_runtime.mission,
             provider=provider,
             model_ver=model_ver,
             model_name=model_name,
             messages=_runtime_messages,
             event_callback=event_callback,
             reports_dir=_SUMMARY_REPORTS_DIR,
-            report_key=mission.session_id or mission_id,
+            report_key=mission_runtime.mission.session_id or mission_id,
             offloader=mission_runtime.workspace,
             agent_tasks=active_agent_tasks,
             store=mission_runtime.store,
@@ -4385,36 +4387,36 @@ async def run_mission(
             fast_summary=bool(fast_summary or run_mode != "fast"),
         )
         clear_session_token_total(session_id or mission_id)
-        return mission
+        return mission_runtime.mission
 
     except (ToolJSONValidationError, QwenModelUnavailableError) as exc:
         # 严格工具 JSON 二次失败或 Qwen 无可用模型都采用确定性安全收尾；
         # 不执行损坏工具参数，也不让任务停留在 running。
-        mission.success = False
-        mission.summary = str(exc)
-        mission.record("system", "model_guard_safe_shutdown", error=str(exc))
-        if mission.phase not in {Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED}:
-            mission.transition(Phase.FAILED, str(exc))
-        for item in mission.plan_items:
+        mission_runtime.mission.success = False
+        mission_runtime.mission.summary = str(exc)
+        mission_runtime.mission.record("system", "model_guard_safe_shutdown", error=str(exc))
+        if mission_runtime.mission.phase not in {Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED}:
+            mission_runtime.mission.transition(Phase.FAILED, str(exc))
+        for item in mission_runtime.mission.plan_items:
             if item.get("status") == "in_progress":
                 item["status"] = "failed"
             elif item.get("status") == "pending":
                 item["status"] = "skipped"
-        mission_runtime.store.save(mission)
-        push_plan_update(mission, event_callback)
+        mission_runtime.store.save(mission_runtime.mission)
+        push_plan_update(mission_runtime.mission, event_callback)
         # 失败也必须先出 summary 报告，之后才向外部报失败（task_error / 返回）。
         # 注意：mission.summary 先置为 str(exc)；若报告成功生成会被报告正文覆盖，
         # 失败原因仍确定性保留在审计链 events（model_guard_safe_shutdown）与
         # task_error 事件中；若报告降级/中断，mission.summary 则保留 str(exc)。
         await _finalize_summary_report(
-            mission,
+            mission_runtime.mission,
             provider=provider,
             model_ver=model_ver,
             model_name=model_name,
             messages=_runtime_messages,
             event_callback=event_callback,
             reports_dir=_SUMMARY_REPORTS_DIR,
-            report_key=mission.session_id or mission_id,
+            report_key=mission_runtime.mission.session_id or mission_id,
             offloader=mission_runtime.workspace,
             agent_tasks=active_agent_tasks,
             store=mission_runtime.store,
@@ -4423,7 +4425,7 @@ async def run_mission(
         )
         if event_callback is not None:
             event_callback("task_error", error=str(exc), agent="system")
-        return mission
+        return mission_runtime.mission
 
     except Exception:  # noqa: BLE001 - 未预期异常统一先出报告再向上抛出
         # 其他未预期异常：同样先尽力生成 summary 报告，之后才向上抛出失败。
@@ -4431,14 +4433,14 @@ async def run_mission(
         # 这里再加一层保险，保证原异常不被 summary 故障掩盖。
         try:
             await _finalize_summary_report(
-                mission,
+                mission_runtime.mission,
                 provider=provider,
                 model_ver=model_ver,
                 model_name=model_name,
                 messages=_runtime_messages,
                 event_callback=event_callback,
                 reports_dir=_SUMMARY_REPORTS_DIR,
-                report_key=mission.session_id or mission_id,
+                report_key=mission_runtime.mission.session_id or mission_id,
                 offloader=mission_runtime.workspace,
                 agent_tasks=active_agent_tasks,
                 store=mission_runtime.store,
