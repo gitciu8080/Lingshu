@@ -296,7 +296,12 @@ def _settled_status(mission: Any) -> str:
 
 
 async def _recycle_resident_entry(entry) -> None:
-    """TTL 到期回收一个常驻会话：关 MCP 会话、释放工作区、清引用。"""
+    """TTL 到期回收一个常驻会话：关 MCP 会话、释放工作区、清引用。
+
+    先把自己从表里摘掉（sweep/trim 已摘过，这里幂等）：直接调用方忘记摘
+    时会留下一个已释放的条目，下一回合会拿它去 begin_turn。
+    """
+    _resident.pop(entry.session_id)
     try:
         await release_mission_runtime(entry.runner.runtime)
     except Exception:  # noqa: BLE001 - 单个会话失败不阻断整轮回收

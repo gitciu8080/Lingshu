@@ -187,6 +187,82 @@ class ApiResidentWiringTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(out.runtime, new_runtime)
         self.assertIs(self.api._resident.get("s1").runner, out)
 
+    async def test_completed_turn_marks_idle_then_recycle_settles(self) -> None:
+        """整条链路：回合成功 → 入表 + DB idle → TTL 回收 → DB 回终态。"""
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        import core.auth as auth
+        import core.session_store as session_store
+
+        class _CompletedMission:
+            phase = SimpleNamespace(value="completed")
+            success = True
+
+        with tempfile.TemporaryDirectory() as temp:
+            db_patch = patch.object(
+                auth, "DB_PATH", Path(temp) / "sessions.db",
+            )
+            db_patch.start()
+            try:
+                conn = auth.get_db()
+                conn.execute(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL)"
+                )
+                conn.execute("INSERT INTO users (id, username) VALUES (1, 'tester')")
+                conn.commit()
+                conn.close()
+                session_store.init_sessions_db()
+                session_store.create_session(1, "10.0.0.1", session_id="sess-int")
+
+                runtime = MissionRuntime(
+                    mission=_CompletedMission(), store=object(),
+                )
+
+                async def fake_run_mission(**kwargs):
+                    kwargs["runtime_sink"]["runtime"] = runtime
+                    return SimpleNamespace(
+                        phase=SimpleNamespace(value="completed"),
+                        success=True, flag=None, summary="",
+                    )
+
+                ctx = self.api.SessionContext(
+                    session_id="sess-int", user_id=1, input_queue=asyncio.Queue(),
+                )
+                with patch.object(self.api, "run_mission", new=fake_run_mission), patch.object(
+                    self.api, "_save_long_term_memory", lambda *a, **k: None,
+                ):
+                    await self.api._run_and_cleanup(
+                        "sess-int", ctx, "10.0.0.1", "g", "Min", "deepseek",
+                        lambda *a, **k: None,
+                    )
+
+                self.assertEqual(
+                    session_store.get_session("sess-int")["status"], "idle",
+                    "容器保留后投影必须是 idle",
+                )
+                entry = self.api._resident.get("sess-int")
+                self.assertIsNotNone(entry)
+                self.assertIs(entry.runner.runtime, runtime)
+
+                svc = SimpleNamespace(unpin=AsyncMock(), close_one=AsyncMock())
+                with patch.object(
+                    self.api, "get_workspace_service", return_value=svc,
+                ), patch.object(
+                    self.api, "release_mission_runtime", new=AsyncMock(),
+                ):
+                    await self.api._recycle_resident_entry(entry)
+
+                self.assertEqual(
+                    session_store.get_session("sess-int")["status"], "completed",
+                    "容器回收后必须收敛回终态",
+                )
+                self.assertIsNone(self.api._resident.get("sess-int"))
+            finally:
+                self.api._terminal_contexts.pop("sess-int", None)
+                db_patch.stop()
+
     async def test_release_pops_and_closes_workspace(self) -> None:
         runtime = self._runtime()
         self.api._resident.put(
