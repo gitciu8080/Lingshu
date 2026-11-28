@@ -2301,8 +2301,13 @@ def create_orchestrator_agent(
                     f"未启用 {key!r} 专家。当前可用：{', '.join(sorted(extra_experts))}。"
                     "侦察/攻击/逆向请用各自的 dispatch 工具。"
                 )
-            if not str(objective or "").strip():
-                return "objective 不能为空：请给出一句自包含的聚焦任务描述。"
+            from agent import governor as _governor
+
+            rejection = _governor.check_dispatch(
+                mission, key, objective, available_roles=list(extra_experts),
+            )
+            if rejection:
+                return rejection
             facts_before = len(mission.facts)
             try:
                 report = await run_expert_reply_with_continuation(
