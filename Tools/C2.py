@@ -84,8 +84,37 @@ class C2Config:
     timeout: float = DEFAULT_TIMEOUT
 
 
+def _env_timeout() -> float:
+    try:
+        return max(3.0, float(os.getenv("LINGSHU_MSF_RPC_TIMEOUT", str(DEFAULT_TIMEOUT))))
+    except ValueError:
+        return DEFAULT_TIMEOUT
+
+
 def load_config() -> C2Config | None:
-    """从环境读取 msfrpcd 凭据；未配置返回 None（调用方降级）。"""
+    """读取 msfrpcd 连接配置：界面/DB 配置优先，环境变量回退。
+
+    ``core.c2_config`` 负责加密落盘与环境变量兜底；它不可用（例如脱离主程序
+    单独跑工具）时才退回纯环境变量路径。未配置返回 None，调用方降级。
+    """
+    try:
+        from core.c2_config import load_c2_config
+    except Exception:  # noqa: BLE001 - 工具可脱离主程序独立使用
+        load_c2_config = None
+    if load_c2_config is not None:
+        try:
+            data = load_c2_config()
+        except Exception:  # noqa: BLE001 - 配置损坏按未配置处理
+            data = None
+        if not data:
+            return None
+        return C2Config(
+            url=str(data.get("url") or DEFAULT_URL),
+            username=str(data.get("username") or "msf"),
+            password=str(data.get("password") or ""),
+            timeout=_env_timeout(),
+        )
+    # 兼容路径：没有 core.c2_config 时的纯环境变量读法
     password = (
         os.getenv("LINGSHU_MSF_RPC_PASSWORD")
         or os.getenv("MSF_RPC_PASSWORD")
@@ -93,10 +122,6 @@ def load_config() -> C2Config | None:
     ).strip()
     if not password:
         return None
-    try:
-        timeout = float(os.getenv("LINGSHU_MSF_RPC_TIMEOUT", str(DEFAULT_TIMEOUT)))
-    except ValueError:
-        timeout = DEFAULT_TIMEOUT
     return C2Config(
         url=(
             os.getenv("LINGSHU_MSF_RPC_URL")
@@ -109,7 +134,7 @@ def load_config() -> C2Config | None:
             or "msf"
         ).strip(),
         password=password,
-        timeout=max(3.0, timeout),
+        timeout=_env_timeout(),
     )
 
 

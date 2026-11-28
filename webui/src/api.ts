@@ -177,6 +177,17 @@ export type UserProfile = {
   created_at?: string;
   last_login?: string;
 };
+export type C2PlatformSettings = {
+  configured: boolean;
+  enabled: boolean;
+  url: string;
+  username: string;
+  has_password: boolean;
+  password_status: "ok" | "invalid" | "unset" | string;
+  hint: string;
+  source: "db" | "env" | "none" | string;
+  updated_at: string;
+};
 export type UsageGroupRow = {
   key: string;
   calls: number;
@@ -566,6 +577,19 @@ export const api = {
       `/api/session/${encodeURIComponent(id)}/c2-consent?grant=${grant}`,
       { method: "POST" },
     ),
+  c2Settings: () => request<C2PlatformSettings>("/api/settings/c2"),
+  saveC2Settings: (payload: {
+    url?: string; username?: string; password?: string; enabled?: boolean;
+  }) =>
+    request<C2PlatformSettings>("/api/settings/c2", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  testC2Settings: () =>
+    request<{
+      available: boolean; version: string; error: string;
+      jobs: number; sessions: number;
+    }>("/api/settings/c2/test", { method: "POST" }),
   remove: (id: string) =>
     request(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" }),
   approval: (id: string) =>

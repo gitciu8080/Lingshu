@@ -1,13 +1,14 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import {
   ArrowDown, ArrowUp, Bot, BrainCircuit, CalendarDays, CheckCircle2, Coins, Globe, KeyRound, LogOut,
-  Plus, RotateCcw, Search, ShieldAlert, Trash2, UserCog, Wrench,
+  Plus, RadioTower, RotateCcw, Search, ShieldAlert, Trash2, UserCog, Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   AgentModelBindingRole,
   api,
   auth,
+  C2PlatformSettings,
   ManagedProvider,
   ModelProviderOption,
   PlatformUsageSummary,
@@ -20,12 +21,13 @@ import { ProviderWizardDialog } from "./ProviderWizard";
 
 // 用户设置页（/settings）：个人版管理台，复用 superadmin 页面的视觉体系。
 // Tab1 大模型供应商（私有池）；Tab2 Agent 模型分工；Tab3 用量统计；Tab4 账号安全。
-type Tab = "providers" | "usage" | "intel" | "account";
+type Tab = "providers" | "usage" | "intel" | "c2" | "account";
 
 const TITLES: Record<Tab, [string, string]> = {
   intel: ["资产测绘引擎", "INTEL SEARCH / FOFA·Hunter·Shodan·ZoomEye API Key"],
   providers: ["大模型供应商管理", "MY LLM PROVIDERS / 私有供应商、模型列表与凭据"],
   usage: ["Token 用量统计", "TOKEN USAGE / 模型推理消耗的输入与输出 Token"],
+  c2: ["C2 通道（Metasploit RPC）", "COMMAND & CONTROL / msfrpcd 连接、凭据与可用性"],
   account: ["账号安全", "ACCOUNT SECURITY / 登录名、邮箱与密码"],
 };
 
@@ -430,6 +432,33 @@ export default function UserSettingsPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [changingPassword, setChangingPassword] = useState(false);
 
+  // ── C2 / msfrpcd（平台级，仅超级管理员）──
+  const [c2Settings, setC2Settings] = useState<C2PlatformSettings | null>(null);
+  const [c2Draft, setC2Draft] = useState({
+    url: "https://127.0.0.1:55553/api/",
+    username: "msf",
+    password: "",
+    enabled: true,
+  });
+  const [c2Saving, setC2Saving] = useState(false);
+  const [c2Testing, setC2Testing] = useState(false);
+  const [c2Test, setC2Test] = useState<{
+    available: boolean; version: string; error: string;
+    jobs: number; sessions: number;
+  } | null>(null);
+
+  const loadC2 = async () => {
+    const data = await api.c2Settings();
+    setC2Settings(data);
+    setC2Draft({
+      url: data.url,
+      username: data.username,
+      password: "",
+      enabled: data.enabled,
+    });
+    setC2Test(null);
+  };
+
   const load = async () => {
     setLoading(true);
     try {
@@ -467,6 +496,49 @@ export default function UserSettingsPage() {
       .catch((error) => toast.error(String(error)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, usageDays]);
+
+  // C2 Tab 激活时拉取平台配置（仅超级管理员能看到该 Tab）
+  useEffect(() => {
+    if (tab !== "c2" || profile?.role !== "superadmin") return;
+    void loadC2().catch((error) => toast.error(String(error)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, profile?.role]);
+
+  const submitC2 = async (event: FormEvent) => {
+    event.preventDefault();
+    setC2Saving(true);
+    try {
+      const payload: {
+        url: string; username: string; enabled: boolean; password?: string;
+      } = {
+        url: c2Draft.url.trim(),
+        username: c2Draft.username.trim() || "msf",
+        enabled: c2Draft.enabled,
+      };
+      // 密码留空 = 保持原密码；填写才更新。
+      if (c2Draft.password.trim()) payload.password = c2Draft.password.trim();
+      const data = await api.saveC2Settings(payload);
+      setC2Settings(data);
+      setC2Draft((draft) => ({ ...draft, password: "" }));
+      toast.success("C2 配置已保存");
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setC2Saving(false);
+    }
+  };
+
+  const testC2 = async () => {
+    setC2Testing(true);
+    setC2Test(null);
+    try {
+      setC2Test(await api.testC2Settings());
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setC2Testing(false);
+    }
+  };
 
   const visibleProviders = useMemo(
     () => providers.filter((item) =>
@@ -530,6 +602,9 @@ export default function UserSettingsPage() {
         <button className={tab === "providers" ? "active" : ""} onClick={() => { setTab("providers"); setSearch(""); }}>大模型供应商</button>
         <button className={tab === "usage" ? "active" : ""} onClick={() => { setTab("usage"); }}>Token 用量</button>
         <button className={tab === "intel" ? "active" : ""} onClick={() => { setTab("intel"); }}>资产测绘引擎</button>
+        {profile?.role === "superadmin" && (
+          <button className={tab === "c2" ? "active" : ""} onClick={() => { setTab("c2"); }}>C2 通道</button>
+        )}
         <button className={tab === "account" ? "active" : ""} onClick={() => { setTab("account"); }}>账号安全</button>
       </nav>
 
@@ -625,6 +700,71 @@ export default function UserSettingsPage() {
         )}
 
         {tab === "intel" && <IntelCard />}
+
+        {tab === "c2" && profile?.role === "superadmin" && (
+          <>
+            <div className="dash-stats">
+              <article className="dash-stat"><RadioTower size={16} /><b style={{ fontSize: 15 }}>{c2Settings?.enabled ? "已启用" : "未启用"}</b><span>通道状态</span></article>
+              <article className="dash-stat"><KeyRound size={16} /><b style={{ fontSize: 15 }}>{c2Settings?.password_status === "ok" ? "已配置" : c2Settings?.password_status === "invalid" ? "密钥失效" : "未配置"}</b><span>RPC 凭据</span></article>
+              <article className="dash-stat"><Globe size={16} /><b style={{ fontSize: 13 }}>{c2Settings?.source === "env" ? "环境变量" : c2Settings?.source === "db" ? "界面配置" : "未配置"}</b><span>配置来源</span></article>
+              <article className="dash-stat"><CheckCircle2 size={16} /><b style={{ fontSize: 13 }}>{c2Test ? (c2Test.available ? "在线" : "不可用") : "未测试"}</b><span>连接测试</span></article>
+            </div>
+            <section className="dash-card dash-wide">
+              <header>msfrpcd 连接
+                <span className="dash-note">平台级配置，仅超级管理员可修改；密码 Fernet 加密落盘，保存后立即生效</span>
+              </header>
+              <form onSubmit={submitC2} className="dash-form">
+                <label>RPC 地址
+                  <input value={c2Draft.url} required placeholder="https://127.0.0.1:55553/api/"
+                    onChange={(e) => setC2Draft((draft) => ({ ...draft, url: e.target.value }))} />
+                </label>
+                <label>用户名
+                  <input value={c2Draft.username} required autoComplete="off"
+                    onChange={(e) => setC2Draft((draft) => ({ ...draft, username: e.target.value }))} />
+                </label>
+                <label>密码
+                  <input type="password" value={c2Draft.password} autoComplete="new-password"
+                    placeholder={c2Settings?.has_password
+                      ? `留空保持现有密码（${c2Settings.hint || "…"}）`
+                      : "msfrpcd -P 设置的密码"}
+                    onChange={(e) => setC2Draft((draft) => ({ ...draft, password: e.target.value }))} />
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <input type="checkbox" checked={c2Draft.enabled} style={{ width: 16, height: 16 }}
+                    onChange={(e) => setC2Draft((draft) => ({ ...draft, enabled: e.target.checked }))} />
+                  启用 C2 通道（关闭后 c2 工具报告不可用，环境变量也不再生效）
+                </label>
+                <div className="user-actions">
+                  <button type="submit" className="danger-button" disabled={c2Saving}>
+                    {c2Saving ? "保存中…" : "保存配置"}
+                  </button>
+                  <button type="button" className="quiet-button"
+                    disabled={c2Testing || !c2Settings?.has_password}
+                    onClick={() => void testC2()}>
+                    {c2Testing ? "测试中…" : "测试连接"}
+                  </button>
+                  <button type="button" className="quiet-button"
+                    onClick={() => void loadC2().catch((error) => toast.error(String(error)))}>
+                    重新读取
+                  </button>
+                </div>
+              </form>
+              {c2Test && (
+                <p className="mini">
+                  {c2Test.available
+                    ? `连接成功：msfrpcd ${c2Test.version}，作业 ${c2Test.jobs}，会话 ${c2Test.sessions}。`
+                    : `连接失败：${c2Test.error || "未知错误"}`}
+                </p>
+              )}
+              <p className="mini muted">
+                启动示例：<code>msfrpcd -S -n -f -U msf -P &lt;password&gt;</code>。
+                关闭 SSL 时地址用 <code>http://</code>；界面未配置时回退
+                <code> LINGSHU_MSF_RPC_URL/USER/PASSWORD</code> 环境变量。
+                这里只配置连接；任务内是否允许 C2 动作仍由「C2 作战台」按会话授权。
+              </p>
+            </section>
+          </>
+        )}
 
         {tab === "account" && profile && (
           <>

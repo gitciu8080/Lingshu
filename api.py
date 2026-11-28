@@ -4284,6 +4284,59 @@ async def get_session_c2(
     }
 
 
+class C2SettingsPayload(BaseModel):
+    url: str | None = None
+    username: str | None = None
+    password: str | None = None   # None=保持不变；""=清除
+    enabled: bool | None = None
+
+
+@app.get("/api/settings/c2")
+async def get_c2_settings(current_user: dict = Depends(get_current_user)):
+    """msfrpcd 平台配置（脱敏；仅超级管理员）。"""
+    _require_superadmin(current_user)
+    from core import c2_config
+
+    return await asyncio.to_thread(c2_config.c2_settings_brief)
+
+
+@app.put("/api/settings/c2")
+async def update_c2_settings(
+    data: C2SettingsPayload,
+    current_user: dict = Depends(get_current_user),
+):
+    """写入 msfrpcd 平台配置（密码 Fernet 加密落盘；仅超级管理员）。"""
+    _require_superadmin(current_user)
+    from core import c2_config
+
+    try:
+        return await asyncio.to_thread(
+            c2_config.set_c2_settings,
+            url=data.url,
+            username=data.username,
+            password=data.password,
+            enabled=data.enabled,
+        )
+    except c2_config.C2ConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/settings/c2/test")
+async def test_c2_settings(current_user: dict = Depends(get_current_user)):
+    """测试当前配置能否连上 msfrpcd（只回摘要，不暴露会话细节）。"""
+    _require_superadmin(current_user)
+    from Tools import C2 as c2_channel
+
+    status = await c2_channel.status()
+    return {
+        "available": bool(status.get("available")),
+        "version": status.get("version") or "",
+        "error": status.get("error") or "",
+        "jobs": len(status.get("jobs") or []),
+        "sessions": len(status.get("sessions") or []),
+    }
+
+
 @app.get("/api/session/{session_id}/intel")
 async def get_session_intel(session_id: str, current_user: dict = Depends(get_current_user)):
     """会话情报视图数据：资产台账 / 攻击链 / 假设 / 发现 / IOC / 等保判定。"""
