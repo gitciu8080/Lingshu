@@ -2765,6 +2765,11 @@ async def run_mission(
             )
             return selected_model
 
+        # 常驻容器挂载点 4/4：模型实例。`_role_model` 只是解析器（返回
+        # role_models 里的共享实例 + 打用量标签），因此这里挂的是同一批引用，
+        # 不需要记忆化。挂载后熔断退避状态随 runtime 存活，续跑不再从零开始。
+        mission_runtime.models = {**role_models, "primary": model}
+
         _user_is_superadmin = (
             user_id is not None and get_user_role(user_id) == "superadmin"
         )
