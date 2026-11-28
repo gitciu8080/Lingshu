@@ -75,6 +75,7 @@ from Tools.tooling import (
 )
 import core.session_store as session_store
 import core.persistence_service as ps
+import core.retention as retention
 from core.session_events import (
     message_operation as _event_persistence_operation,
     session_create_operation,
@@ -128,6 +129,17 @@ from core.model_bindings import (
 )
 
 logger = logging.getLogger(__name__)
+# uvicorn 只给自己的 logger 装 handler；本模块的 logger.info（janitor、保留策略、
+# 启动收敛）此前全部落在 root 的 lastResort 阈值之下被丢弃，运维看不见清理动作。
+# 只处理本模块：有 handler 就不重复装，propagate=False 防重复输出。
+if not logger.handlers:
+    _app_log_handler = logging.StreamHandler()
+    _app_log_handler.setFormatter(logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(name)s - %(message)s",
+    ))
+    logger.addHandler(_app_log_handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
 
 # ── SessionContext 与会话注册表 ──
 
@@ -265,6 +277,10 @@ async def _workspace_janitor_loop() -> None:
         float(os.getenv("LINGSHU_WORKSPACE_JANITOR_INTERVAL_SECONDS", "300")),
     )
     service = get_workspace_service()
+    # 保留策略扫描比 janitor 贵（要 stat 全部会话目录），单独节流；
+    # 首次循环立即跑一次，让积压的长尾数据在启动后就被清掉。
+    retention_cfg = retention.RetentionConfig.from_env()
+    last_retention = 0.0
     while True:
         try:
             protected = await asyncio.to_thread(_protected_upload_paths)
@@ -274,6 +290,19 @@ async def _workspace_janitor_loop() -> None:
             )
             if result["closed_workspaces"] or result["removed_files"] or result["failures"]:
                 logger.info("Workspace janitor 完成: %s", result)
+            if (
+                retention_cfg.enabled
+                and time.monotonic() - last_retention >= retention_cfg.interval_seconds
+            ):
+                last_retention = time.monotonic()
+                report = await asyncio.to_thread(
+                    retention.prune_session_workspaces,
+                    service.root,
+                    config=retention_cfg,
+                    active_session_ids=set(_active_sessions),
+                )
+                if report.staged or report.failures:
+                    logger.info("任务工作区保留策略: %s", report.to_dict())
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -993,6 +1022,22 @@ async def _app_lifespan(_: FastAPI):
         raise
     if repaired:
         logger.info("启动时已从 Mission JSON 校正 %d 条会话索引", repaired)
+    # 进程刚起来，任何 active 都不可能真在跑（_active_sessions 为空）——把上一
+    # 次运行留下的孤儿收敛为 interrupted。phase 与 checkpoint 不动，恢复入口
+    # 照常可用；不收敛的话仪表板的"进行中"会永远虚高。
+    try:
+        orphans = await asyncio.to_thread(
+            retention.reconcile_orphan_sessions,
+            running_session_ids=set(_active_sessions),
+        )
+    except Exception:
+        logger.exception("孤儿会话收敛失败（不阻断启动）")
+    else:
+        if orphans.get("interrupted"):
+            logger.info(
+                "启动时已把 %d 个无人认领的 active 会话标为 interrupted（可 resume）",
+                orphans["interrupted"],
+            )
     _workspace_janitor_task = asyncio.create_task(
         _workspace_janitor_loop(), name="lingshu-workspace-janitor",
     )
@@ -3727,7 +3772,9 @@ async def resume_session(
         }
     # 登记恢复状态并重新启动任务
     await ps.submit([
-        session_update_operation(session_id, resume_status="running"),
+        # interrupted 会话重新跑起来时必须回到 active，否则运行中的会话在列表里
+        # 仍显示"已中断"。phase 保持原值交给 run_mission 的 resume 分支续跑。
+        session_update_operation(session_id, resume_status="running", status="active"),
     ], wait=True)
     goal = session.get("goal") or ""
     provider = session.get("provider") or "deepseek"
@@ -4158,5 +4205,11 @@ async def react_spa(frontend_path: str):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("api:app", host="0.0.0.0", port=8080, reload=False, log_level="info")
+    # SSE 是长连接：浏览器开着的会话流不会自己断，uvicorn 默认无限等
+    # "connections to close"，停服会一直挂着（2026-11-28 实测卡死 >90s，
+    # 只能 SIGKILL）。给优雅关闭设上限，超时后直接结束进程。
+    uvicorn.run(
+        "api:app", host="0.0.0.0", port=8080, reload=False, log_level="info",
+        timeout_graceful_shutdown=5,
+    )
 

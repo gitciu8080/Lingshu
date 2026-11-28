@@ -253,7 +253,13 @@ const MODE_LABELS: Record<string, string> = {
 const STATUS_COLORS: Record<string, string> = {
   completed: "var(--orchestrator)", failed: "var(--attack)",
   running: "var(--recon)", active: "var(--recon)",
+  interrupted: "var(--dim)",
   cancelled: "var(--dim)", pending: "var(--dim)",
+};
+// interrupted：进程重启时被收敛的会话——没有进程在跑，但 phase 未终态，可恢复。
+const STATUS_LABELS: Record<string, string> = {
+  completed: "已完成", failed: "已失败", cancelled: "已取消",
+  active: "进行中", running: "进行中", interrupted: "已中断", pending: "等待中",
 };
 
 export function DashboardView({ onOpenSession }: { onOpenSession: (id: string) => void }) {
@@ -295,7 +301,7 @@ export function DashboardView({ onOpenSession }: { onOpenSession: (id: string) =
               {statusData.map((d) => (
                 <li key={d.label}>
                   <i style={{ background: d.color }} />
-                  {d.label}: <b>{d.value}</b>
+                  {STATUS_LABELS[d.label] || d.label}: <b>{d.value}</b>
                 </li>
               ))}
             </ul>
