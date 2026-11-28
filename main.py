@@ -53,6 +53,10 @@ from LLM.model import (  # 创建 LLM 模型实例（供应商目录驱动）
     set_usage_context,
 )
 from core.TaskState import MissionState, MissionStore, Phase  # 任务状态、持久化存储、阶段枚举
+from core.session_runner import (  # 常驻会话容器与回合复用判定
+    MissionRuntime,
+    runtime_matches_disk,
+)
 from agent.Analysis import create_analysis_agent  # 漏洞研判专家（纯推理）
 from Tools.archive import safe_extract, SafeExtractError  # 安全解压（防路径穿越等）
 from agent.Attack import close_attack_agent, create_attack_agent  # 攻击手 Agent（分析 + 利用）
@@ -1758,6 +1762,29 @@ def _record_operator_intel(mission: MissionState, text: str) -> str:
     return evidence.id
 
 
+def _bind_phase_events(
+    mission: MissionState,
+    event_callback: Callable[[str, dict[str, Any]], None] | None,
+) -> None:
+    """把阶段迁移事件绑定到当前事件出口（运行期绑定，不落盘）。
+
+    新建任务与 resume/常驻复用都必须重绑：事件闭包属于当前回合的 SSE 订阅，
+    复用一个还绑着上一回合闭包的 mission 实例，phase_change 会写进已断开的
+    旧订阅。
+    """
+    if event_callback is None:
+        return
+    mission.bind_phase_callback(
+        lambda previous, current, reason: event_callback(
+            "phase_change",
+            phase=current.value,
+            previous_phase=previous.value,
+            reason=reason,
+            agent="system",
+        ),
+    )
+
+
 async def run_mission(
     target: str,
     goal: str,
@@ -1785,6 +1812,9 @@ async def run_mission(
     token_soft_budget: int = 0,
     mission_mode: str = "",
     auto_scope_expand: bool = False,
+    existing_runtime: MissionRuntime | None = None,
+    keep_runtime: bool = False,
+    runtime_sink: dict[str, Any] | None = None,
 ) -> MissionState:
     """执行一次有明确授权范围的安全测试任务（核心工作流）。
 
@@ -1822,6 +1852,13 @@ async def run_mission(
         steering_state: 运行时追加指令共享状态 {"pending": str|None, "processed": bool}
         authorization_source: 审计记录中的授权入口来源（CLI 或 Agent Service）
         authorized_target: 当本地附件与网络目标同时提交时的独立网络授权目标
+        existing_runtime: 常驻会话复用入口——上一回合留下的 MissionRuntime。
+            仅当 keep_runtime=True 且内存 mission 与磁盘快照完全一致时才复用；
+            不一致（外部进程改过状态）则忽略它、以磁盘为准重建。
+        keep_runtime: 回合结束时保留 runtime（专家与工作区不关闭），由
+            SessionRunner.recycle 负责最终释放。默认 False = 历史一次性行为。
+        runtime_sink: 可选的出参容器；建壳后写入 ``{"runtime": MissionRuntime}``，
+            供 api 层把常驻容器收进 _active_sessions（run_mission 返回值不变）。
 
     Returns:
         最终任务状态 MissionState（含 plan / flag / success 等）
@@ -1916,27 +1953,44 @@ async def run_mission(
     # ── 4b. 崩溃恢复分支（resume=True）──
     # 从权威 Mission JSON 恢复：终态不重放；不确定动作禁止自动重放；
     # 其余从最近一次已提交 checkpoint 继续。
+    _reuse_runtime = False
     if resume:
         existing = store.load()
         if existing is None:
             raise RuntimeError(f"无法恢复任务：状态文件不存在（{store.path}）")
+        # 常驻复用判定：只有调用方要求保留 runtime（keep_runtime）且内存实例
+        # 与磁盘快照完全一致时才复用同一对象；否则以磁盘为准重建。磁盘被
+        # 外部进程改过时若复用旧实例，会在下一次 save 里把外部变更静默覆盖。
+        _reuse_runtime = bool(
+            keep_runtime
+            and existing_runtime is not None
+            and runtime_matches_disk(existing_runtime, existing)
+        )
+        if _reuse_runtime:
+            target_mission = existing_runtime.mission
+        else:
+            existing_runtime = None
+            target_mission = existing
         if (
             continuation
-            and existing.phase in (Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED)
+            and target_mission.phase in (Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED)
         ):
             # 对话式续跑：操作员在终态会话里发了新消息，把任务重新打开再跑一轮。
             # 只在这里允许终态 → 工作阶段（受控例外），并留 mission_reopened 审计。
-            previous_phase = existing.phase.value
-            if existing.reopen("操作员新消息续跑"):
-                print(f"[系统] 对话续跑：任务由 {previous_phase} 重开至 {existing.phase.value}")
-        if existing.phase in (Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED):
-            print(f"[系统] 任务已处于终态 {existing.phase.value}，不重复执行")
-            return existing
-        if existing.resume_status == "uncertain":
+            previous_phase = target_mission.phase.value
+            if target_mission.reopen("操作员新消息续跑"):
+                print(f"[系统] 对话续跑：任务由 {previous_phase} 重开至 {target_mission.phase.value}")
+        if target_mission.phase in (Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED):
+            print(f"[系统] 任务已处于终态 {target_mission.phase.value}，不重复执行")
+            return target_mission
+        if target_mission.resume_status == "uncertain":
             raise RuntimeError(
                 "会话存在未确认的不确定动作，禁止自动重放；请先确认后重试"
             )
-        mission = existing
+        mission = target_mission
+        # 事件绑定不落盘：resume（磁盘加载）与常驻复用（内存实例）都要重绑到
+        # 本回合的订阅；复用时 mission 上还留着上一回合的旧闭包。
+        _bind_phase_events(mission, event_callback)
         if not mission.mission_mode:
             mission.mission_mode = _mission_mode(target_spec, goal_text, taskbook_text)
         if not mission.declared_scope:
@@ -2027,16 +2081,7 @@ async def run_mission(
             manifest_schema_version=1,
             available_commands=available_commands,
         )
-        if event_callback is not None:
-            mission.bind_phase_callback(
-                lambda previous, current, reason: event_callback(
-                    "phase_change",
-                    phase=current.value,
-                    previous_phase=previous.value,
-                    reason=reason,
-                    agent="system",
-                ),
-            )
+        _bind_phase_events(mission, event_callback)
         store.save(mission)
 
     # ── 任务复杂度（仅用于角色 ReAct 迭代配置，不限制行动或工具次数）──
@@ -2049,10 +2094,15 @@ async def run_mission(
     print(f"[系统] 任务复杂度: {complexity}，行动与工具调用均不设总次数预算")
 
     # ── 动态授权范围注册表 ──
-    scope_registry = ScopeRegistry()
-    # 从持久化恢复（崩溃恢复场景）
-    if mission.authorized_scope:
-        scope_registry.restore(mission.authorized_scope)
+    # 复用 runtime 时必须沿用同一个 scope_registry 对象：已物化的 Attack/Hunt
+    # 专家持有它的引用，重建会让它们拿着旧范围继续跑（新批的授权对它们不可见）。
+    if _reuse_runtime and existing_runtime.scope_registry is not None:
+        scope_registry = existing_runtime.scope_registry
+    else:
+        scope_registry = ScopeRegistry()
+        # 从持久化恢复（崩溃恢复场景）
+        if mission.authorized_scope:
+            scope_registry.restore(mission.authorized_scope)
     # 无论新建还是恢复，都必须重新确认原始目标在注册表中。
     # 旧会话可能没有 authorized_scope 快照，或者快照来自范围审批前；
     # 原始 target_spec.host 是本次任务的既有授权输入，不属于范围扩展。
@@ -2082,25 +2132,45 @@ async def run_mission(
     # 迁移已完成：mission/store/workspace 的读取点全部改走 mission_runtime.*，
     # 建壳之后不再有同名局部变量（见下方 del），后续 serve_turns 拆分直接以
     # runtime 为唯一入口。
-    from core.session_runner import MissionRuntime
 
     # 注意：本作用域已有 `runtime`（RuntimeConfig），此处必须用不同名字，
     # 否则会遮蔽配置对象（workspace_mode/command_timeout 等全部失效）。
-    mission_runtime = MissionRuntime(
-        mission=mission,
-        store=store,
-        scope_registry=scope_registry,
-        event_callback=event_callback,
-        steering_state=steering_state if steering_state is not None else {},
-        run_mode=run_mode,
-        mission_mode=mission.mission_mode or mission_mode,
-        target=str(target or ""),
-        goal=str(goal or ""),
-    )
+    if _reuse_runtime:
+        # 常驻复用：容器本身保留（专家/工作区/MCP 句柄都在里面），只把每回合
+        # 会变的东西重绑到本轮——事件出口、插话队列、模式与目标。
+        mission_runtime = existing_runtime
+        mission_runtime.event_callback = event_callback
+        mission_runtime.scope_registry = scope_registry
+        mission_runtime.steering_state = steering_state if steering_state is not None else {}
+        mission_runtime.run_mode = run_mode
+        mission_runtime.mission_mode = mission_runtime.mission.mission_mode or mission_mode
+        mission_runtime.target = str(target or "")
+        mission_runtime.goal = str(goal or "")
+    else:
+        mission_runtime = MissionRuntime(
+            mission=mission,
+            store=store,
+            scope_registry=scope_registry,
+            event_callback=event_callback,
+            steering_state=steering_state if steering_state is not None else {},
+            run_mode=run_mode,
+            mission_mode=mission.mission_mode or mission_mode,
+            target=str(target or ""),
+            goal=str(goal or ""),
+        )
     # 迁移护栏：销毁局部绑定后，任何漏改的 `store.` / `mission.` 读写都会
     # 立刻抛 NameError，而不是静默读旧对象。mission 放到最后一段，是因为
     # resume 分支的 `mission = existing` 会在建壳之前重新赋值——建壳之后
     # runtime 拿到的已是最终对象，此时销毁局部绑定才安全。
+    if runtime_sink is not None:
+        runtime_sink["runtime"] = mission_runtime
+    elif keep_runtime and not _reuse_runtime:
+        # 保留 runtime 却没人接住它：GC 回收不了 MCP/shell 句柄，会泄漏。
+        # 这是接线错误（api 层必须同时传 runtime_sink），记一行便于排查。
+        print(
+            "[系统] keep_runtime=True 但未提供 runtime_sink：常驻容器无人持有",
+            flush=True,
+        )
     del store, mission
 
     # ── v0.3.0：Workspace v2 标识 ──
@@ -2649,7 +2719,11 @@ async def run_mission(
         if use_v2_workspace:
             # 常驻容器挂载点 3/4：工作区句柄跨回合复用，不随回合重建。
             # 已删除局部变量——读取方一律走 mission_runtime.workspace。
-            mission_runtime.workspace = await ws_service.get(user_id, mission_id)
+            # 复用时不重新 get：已物化专家的 offloader/artifact_root 在构造时
+            # 绑定了这个句柄，换对象等于让它们写进已关闭的旧工作区。keep_runtime
+            # 路径全程 pin 住，缓存条目不会被 idle 清理掉。
+            if not (_reuse_runtime and mission_runtime.workspace is not None):
+                mission_runtime.workspace = await ws_service.get(user_id, mission_id)
             await ws_service.pin(user_id, mission_id)
             ws_root = ws_service.workspace_dir(user_id, mission_id)
         else:
@@ -2964,20 +3038,32 @@ async def run_mission(
             brain = None
         # O10：Analysis 单实例被 Attack/Reserve 双方委托，Agent state 无并发
         # 保护——共享锁保证前台 Attack 与后台 Reserve 的研判串行化。
-        analysis_lock = asyncio.Lock()
-        analysis = LazyAgent(
-            ANALYSIS_EXPERT,
-            lambda: create_analysis_agent(
-                _role_model("analysis"),
-                offloader=mission_runtime.workspace,
-                context_config=_role_context("analysis"),
-                state=(
-                    build_role_agent_state(mission_id, "analysis")
-                    if use_v2_workspace else None
-                ),
-                mission_mode=mission_mode,
-            ),
+        # 常驻复用：锁必须跨回合同一把——复用后的 Attack/Reserve 仍指向同一个
+        # Analysis 实例，每回合新建锁等于把互斥悄悄失效。
+        if mission_runtime.analysis_lock is None:
+            mission_runtime.analysis_lock = asyncio.Lock()
+        analysis_lock = mission_runtime.analysis_lock
+        _reused_analysis = (
+            mission_runtime.experts.get("analysis") if _reuse_runtime else None
         )
+        if _reused_analysis is not None:
+            # 复用的 Attack/Reserve 工厂闭包里持有的就是上一回合的 Analysis
+            # 实例；这里若另建一个，两队人会用同一份 agent_state 各写各的。
+            analysis = _reused_analysis
+        else:
+            analysis = LazyAgent(
+                ANALYSIS_EXPERT,
+                lambda: create_analysis_agent(
+                    _role_model("analysis"),
+                    offloader=mission_runtime.workspace,
+                    context_config=_role_context("analysis"),
+                    state=(
+                        build_role_agent_state(mission_id, "analysis")
+                        if use_v2_workspace else None
+                    ),
+                    mission_mode=mission_mode,
+                ),
+            )
 
         # ── 6. Recon / Triage 路由 ──
         # 文件目标默认先做 ArtifactTriage，但只要文件/任务书声明了网络目标，
@@ -3525,14 +3611,33 @@ async def run_mission(
                 analysis_lock=analysis_lock,
             )
 
-        attack = LazyAgent(
-            attack_expert_name(
+        # 常驻复用：已挂载的专家直接取回，不再重建 LazyAgent——物化过的
+        # Attack/Reserve（MCP、Skill、工具 schema）是续跑冷启动的大头。
+        # 复用时工厂闭包指向同一 runtime 与本任务对象，语义不变；题型若在
+        # 上一回合后发生变化，按最新 expert_name 重置（不物化，只改名）。
+        _reused_attack = (
+            mission_runtime.experts.get("attack") if _reuse_runtime else None
+        )
+        if _reused_attack is not None:
+            attack = _reused_attack
+            _expert_name = attack_expert_name(
                 str((mission_runtime.mission.category_decision or {}).get("primary") or "unknown"),
                 target_spec.kind,
                 mission_runtime.mission.plan[:_win_chars("attack", 2000)],
-            ),
-            _load_attack_agent,
-        )
+            )
+            if getattr(attack, "name", "") != _expert_name:
+                _dropped = await attack.reset(name=_expert_name)
+                if _dropped is not None:
+                    await close_attack_agent(_dropped)
+        else:
+            attack = LazyAgent(
+                attack_expert_name(
+                    str((mission_runtime.mission.category_decision or {}).get("primary") or "unknown"),
+                    target_spec.kind,
+                    mission_runtime.mission.plan[:_win_chars("attack", 2000)],
+                ),
+                _load_attack_agent,
+            )
 
         async def _on_category_changed(
             previous: str,
@@ -3614,7 +3719,13 @@ async def run_mission(
                 analysis_lock=analysis_lock,
             )
 
-        reserve = LazyAgent(REVERSE_EXPERT, _load_reverse_agent)
+        _reused_reserve = (
+            mission_runtime.experts.get("reserve") if _reuse_runtime else None
+        )
+        if _reused_reserve is not None:
+            reserve = _reused_reserve
+        else:
+            reserve = LazyAgent(REVERSE_EXPERT, _load_reverse_agent)
         scope_auditor = LazyAgent(
             SCOPE_AUDITOR_EXPERT,
             lambda: create_scope_auditor_agent(model),
@@ -3622,47 +3733,62 @@ async def run_mission(
 
         # 蓝队专家（标准/快速共用）：hunt 只读检索，detect 写规则 + YARA 自验。
         # 放在分支之前构造，两种模式都能派到；具体是否挂工具由各自调度器决定。
-        hunt = LazyAgent(
-            HUNT_EXPERT,
-            lambda: create_hunt_agent(
-                _role_model("recon"),
-                workdir=str(command_workdir),
-                timeout=runtime.command_timeout,
-                scope_registry=scope_registry,
-                artifact_root=ws_root,
-                offloader=mission_runtime.workspace,
-                context_config=_role_context("recon"),
-                state=(
-                    build_role_agent_state(mission_id, "hunt")
-                    if use_v2_workspace else None
-                ),
-                workspace_root=str(ws_root) if ws_root else None,
-            ),
+        _reused_hunt = (
+            mission_runtime.experts.get("hunt") if _reuse_runtime else None
         )
-        detect = LazyAgent(
-            DETECT_EXPERT,
-            lambda: create_detect_agent(
-                _role_model("recon"),
-                workdir=str(command_workdir),
-                timeout=runtime.command_timeout,
-                scope_registry=scope_registry,
-                artifact_root=ws_root,
-                offloader=mission_runtime.workspace,
-                context_config=_role_context("recon"),
-                state=(
-                    build_role_agent_state(mission_id, "detect")
-                    if use_v2_workspace else None
+        if _reused_hunt is not None:
+            hunt = _reused_hunt
+        else:
+            hunt = LazyAgent(
+                HUNT_EXPERT,
+                lambda: create_hunt_agent(
+                    _role_model("recon"),
+                    workdir=str(command_workdir),
+                    timeout=runtime.command_timeout,
+                    scope_registry=scope_registry,
+                    artifact_root=ws_root,
+                    offloader=mission_runtime.workspace,
+                    context_config=_role_context("recon"),
+                    state=(
+                        build_role_agent_state(mission_id, "hunt")
+                        if use_v2_workspace else None
+                    ),
+                    workspace_root=str(ws_root) if ws_root else None,
                 ),
-                workspace_root=str(ws_root) if ws_root else None,
-            ),
+            )
+        _reused_detect = (
+            mission_runtime.experts.get("detect") if _reuse_runtime else None
         )
+        if _reused_detect is not None:
+            detect = _reused_detect
+        else:
+            detect = LazyAgent(
+                DETECT_EXPERT,
+                lambda: create_detect_agent(
+                    _role_model("recon"),
+                    workdir=str(command_workdir),
+                    timeout=runtime.command_timeout,
+                    scope_registry=scope_registry,
+                    artifact_root=ws_root,
+                    offloader=mission_runtime.workspace,
+                    context_config=_role_context("recon"),
+                    state=(
+                        build_role_agent_state(mission_id, "detect")
+                        if use_v2_workspace else None
+                    ),
+                    workspace_root=str(ws_root) if ws_root else None,
+                ),
+            )
 
-        # 常驻容器挂载点 2/4 + 4/4：四类专家一次性挂齐。attack/reserve 在
-        # 上方已构造，hunt/detect 紧随其后——这里统一登记，避免后面的赋值
-        # 覆盖掉先挂的项。
+        # 常驻容器挂载点 2/4 + 4/4：专家一次性挂齐。attack/reserve 在上方已
+        # 构造，hunt/detect 紧随其后——这里统一登记，避免后面的赋值覆盖掉先挂
+        # 的项。复用时这几个就是同一批对象，赋值幂等。
+        # analysis 不是可派工角色，但被 Attack/Reserve 的内部工具持有；复用专家
+        # 时必须一并复用，否则同一份 agent_state 会出现两个推理实例。
         mission_runtime.experts = {
             "attack": attack, "reserve": reserve,
             "hunt": hunt, "detect": detect,
+            "analysis": analysis,
         }
 
         # ── 9. 主调度 Agent ──
@@ -4468,8 +4594,13 @@ async def run_mission(
             pass
         # AgentScope 官方方式：取消直接承载 reply_stream 的 task。
         await cancel_agent_tasks(active_agent_tasks)
-        await close_attack_agent(attack)
-        await close_reverse_agent(reserve)
+        # 释放策略分两段：keep_runtime=True（常驻会话的回合之间）只做"每回合
+        # 必做"的清理——取消 task、复位上下文绑定、终止进程组；专家 MCP/IDA
+        # 句柄与工作区留给 SessionRunner.recycle 统一释放，否则下一回合拿到
+        # 的是已关闭的句柄。默认 False 时与历史行为完全一致。
+        if not keep_runtime:
+            await close_attack_agent(attack)
+            await close_reverse_agent(reserve)
         reset_agent_tasks(agent_tasks_token)
         if expert_roster_token is not None:
             reset_expert_roster(expert_roster_token)
@@ -4481,12 +4612,13 @@ async def run_mission(
         await process_tracker.terminate_all()
         reset_process_tracker(process_tracker_token)
         # v0.3.0：任务结束关闭本会话 Workspace（释放 MCP 与对象；磁盘
-        # 数据保留，供 resume 或审计使用）
-        try:
-            await ws_service.unpin(user_id, mission_id)
-            await ws_service.close_one(user_id, mission_id)
-        except Exception:  # noqa: BLE001
-            pass
+        # 数据保留，供 resume 或审计使用）。常驻复用时不关，交由 recycle。
+        if not keep_runtime:
+            try:
+                await ws_service.unpin(user_id, mission_id)
+                await ws_service.close_one(user_id, mission_id)
+            except Exception:  # noqa: BLE001
+                pass
         # 确保输入队列消费者在任务结束（无论正常/异常）后都被清理
         if consumer_task is not None and not consumer_task.done():
             consumer_task.cancel()

@@ -14,6 +14,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -33,6 +35,9 @@ class MissionRuntime:
         experts: 角色 → LazyAgent。物化后跨回合复用，但目标变化时要 reset。
         approval_broker: 人工审批协调器；跨回合存活，否则挂起的审批会丢失。
         scope_registry: 授权范围注册表（含观测对象轨）。
+        analysis_lock: Attack/Reserve 共用的 Analysis 互斥锁。复用专家时必须
+            沿用同一把锁——复用后的两个专家仍调用同一个 Analysis 实例，
+            换新锁等于把互斥失效。
         event_callback: 事件出口；每回合由 api 层重新绑定到当前 SSE 订阅。
         agent_tasks: 子 Agent 任务注册表，取消时按它穿透。
         steering_state: 运行时追加指令队列（回合内插话）。
@@ -49,6 +54,7 @@ class MissionRuntime:
     experts: dict[str, Any] = field(default_factory=dict)
     approval_broker: Any = None
     scope_registry: Any = None
+    analysis_lock: Any = None
     event_callback: Callable[..., Any] | None = None
     agent_tasks: set[Any] = field(default_factory=set)
     steering_state: dict[str, Any] = field(default_factory=dict)
@@ -277,3 +283,31 @@ def verify_bindings(runtime: MissionRuntime, **expected: Any) -> dict[str, bool]
         name: getattr(runtime, name, None) is value
         for name, value in expected.items()
     }
+
+
+def mission_digest(mission: Any) -> str:
+    """任务状态的内容指纹（规范化 JSON 的 SHA-256）。
+
+    用于判断内存实例与磁盘快照是否等价。刻意用 to_dict 全量比较而不是
+    (events 长度, checkpoint_seq) 之类的轻量标记：轻量标记漏掉"只改字段不写
+    审计"的外部编辑，而那种分叉恰恰是最危险的。
+    """
+    payload = mission.to_dict()
+    canonical = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def runtime_matches_disk(runtime: MissionRuntime, disk_mission: Any) -> bool:
+    """内存里的 mission 是否与磁盘快照一致（一致才允许复用 runtime）。
+
+    不一致意味着有外部进程（CLI、另一个 worker）改过权威状态；此时必须以
+    磁盘为准重建，不能用旧内存实例覆盖——那会把外部变更静默吞掉。
+    """
+    memory = getattr(runtime, "mission", None)
+    if memory is None or disk_mission is None:
+        return False
+    if getattr(memory, "session_id", None) != getattr(disk_mission, "session_id", None):
+        return False
+    return mission_digest(memory) == mission_digest(disk_mission)

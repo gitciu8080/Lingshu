@@ -6,11 +6,14 @@
 """
 from __future__ import annotations
 
+import copy
 import unittest
 
+from core.TaskState import MissionState
 from core.session_runner import (
     DEFAULT_IDLE_TTL_SECONDS,
     MissionRuntime,
+    runtime_matches_disk,
     verify_bindings,
 )
 
@@ -63,6 +66,50 @@ class MissionRuntimeTest(unittest.TestCase):
         self.assertFalse(summary["approval_pending"])
         # 摘要里只出现名字，不出现对象 repr
         self.assertNotIn("object at 0x", str(summary))
+
+
+class RuntimeMatchesDiskTest(unittest.TestCase):
+    """复用 runtime 的前提：内存 mission 与磁盘快照逐字段一致。
+
+    不一致就意味着外部进程改过权威状态；此时复用旧实例会在下一次 save 里
+    把外部变更静默覆盖，所以判据必须走全量内容指纹而不是"事件条数"。
+    """
+
+    def _mission(self, session_id: str = "s-1") -> MissionState:
+        return MissionState(
+            target="10.0.0.5", goal="应急研判", authorized=True,
+            session_id=session_id,
+        )
+
+    def _runtime(self, mission) -> MissionRuntime:
+        return MissionRuntime(mission=mission, store=object())
+
+    def test_identical_state_matches(self) -> None:
+        mission = self._mission()
+        self.assertTrue(runtime_matches_disk(self._runtime(mission), mission))
+
+    def test_equivalent_copy_matches(self) -> None:
+        mission = self._mission()
+        self.assertTrue(
+            runtime_matches_disk(self._runtime(mission), copy.deepcopy(mission)),
+        )
+
+    def test_unsaved_memory_change_breaks_match(self) -> None:
+        mission = self._mission()
+        disk_snapshot = copy.deepcopy(mission)  # 磁盘侧：变更前的快照
+        runtime = self._runtime(mission)
+        mission.record("system", "unsaved_change")
+        self.assertFalse(runtime_matches_disk(runtime, disk_snapshot))
+
+    def test_different_session_never_matches(self) -> None:
+        mission = self._mission("s-1")
+        self.assertFalse(
+            runtime_matches_disk(self._runtime(mission), self._mission("s-2")),
+        )
+
+    def test_missing_side_returns_false(self) -> None:
+        self.assertFalse(runtime_matches_disk(self._runtime(None), self._mission()))
+        self.assertFalse(runtime_matches_disk(self._runtime(self._mission()), None))
 
 
 class EmitProxyTest(unittest.TestCase):
