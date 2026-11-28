@@ -559,6 +559,9 @@ export const api = {
       assets: { id: string; host: string; port: number | null; service: string;
         source: string; confidence: number; first_seen: string;
         last_seen: string; evidence_ids: string[] }[];
+      endpoints: { id: string; host: string; port: number | null; scheme?: string;
+        path: string; method: string; status?: number | null; title?: string;
+        params?: string[]; source?: string; evidence_ids?: string[] }[];
       attack_chain: { objective?: string; report?: string; service?: string;
         cve?: string }[];
       hypotheses: { id?: string; statement?: string; status?: string }[];

@@ -60,6 +60,7 @@ from agent.categorize import (
     CategoryDecision,
     evaluate_reclassification,
     extract_assets,
+    extract_endpoints,
     extract_iocs,
     extract_verdicts,
     extract_recon_signals,
@@ -88,6 +89,36 @@ _IR_PHASES = {
     Phase.IR_IDENTIFICATION, Phase.IR_CONTAINMENT,
     Phase.IR_ERADICATION, Phase.IR_RECOVERY,
 }
+
+
+def _register_endpoints(
+    mission: MissionState,
+    report: str,
+    *,
+    source: str,
+    evidence_id: str,
+) -> int:
+    """把报告里的 URL / METHOD+路径 确定性登记为端点记录，返回新增条数。
+
+    资产台账只到 host:port，报告里的发现因此回连不到具体 URL。端点层的职责
+    就是把「哪台机器的哪个路径、什么方法、什么状态码、什么标题」记下来。
+    """
+    before = len(mission.endpoints)
+    default_host = str((mission.target_spec or {}).get("host") or mission.target or "")
+    for endpoint in extract_endpoints([report], default_host=default_host):
+        mission.add_endpoint(
+            endpoint["host"],
+            path=endpoint["path"],
+            method=endpoint["method"],
+            port=endpoint.get("port"),
+            scheme=endpoint.get("scheme", "http"),
+            status=endpoint.get("status"),
+            title=endpoint.get("title", ""),
+            params=endpoint.get("params") or [],
+            source=source,
+            evidence_ids=[evidence_id],
+        )
+    return len(mission.endpoints) - before
 
 
 def _auto_expand_scope_for_asset(
@@ -557,6 +588,9 @@ def create_orchestrator_agent(
             ):
                 store.save(mission)
         mission.add_finding("Recon", report)
+        _register_endpoints(
+            mission, report, source=selected_recon.name, evidence_id=evidence.id,
+        )
         mission.finish_attempt(
             attempt,
             "success",
@@ -938,6 +972,9 @@ def create_orchestrator_agent(
                 category=str((mission.category_decision or {}).get("primary") or ""),
                 confidence=0.85,
             )
+        _register_endpoints(
+            mission, report, source=attack_agent.name, evidence_id=evidence.id,
+        )
         mission.add_attack_step(objective, report, service, cve)
         mission.finish_attempt(
             attempt,

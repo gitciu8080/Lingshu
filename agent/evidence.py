@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent.categorize import extract_assets, extract_recon_signals
+from agent.categorize import extract_assets, extract_endpoints, extract_recon_signals
 
 
 def register_expert_report(
@@ -28,6 +28,8 @@ def register_expert_report(
     finding_label: str = "",
     extract_signal_facts: bool = False,
     extract_asset_records: bool = False,
+    extract_endpoint_records: bool = False,
+    default_host: str = "",
     checkpoint_reason: str = "",
     save: bool = True,
 ) -> dict[str, Any]:
@@ -71,6 +73,21 @@ def register_expert_report(
                 source=source,
                 evidence_ids=[evidence.id],
                 confidence=0.85,
+            )
+
+    if extract_endpoint_records:
+        for endpoint in extract_endpoints([text], default_host=default_host):
+            mission.add_endpoint(
+                endpoint["host"],
+                path=endpoint["path"],
+                method=endpoint["method"],
+                port=endpoint.get("port"),
+                scheme=endpoint.get("scheme", "http"),
+                status=endpoint.get("status"),
+                title=endpoint.get("title", ""),
+                params=endpoint.get("params") or [],
+                source=source,
+                evidence_ids=[evidence.id],
             )
 
     if finding_label:

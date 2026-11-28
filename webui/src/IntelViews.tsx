@@ -136,6 +136,9 @@ export type SessionIntel = {
   assets: { id: string; host: string; port: number | null; service: string;
             source: string; confidence: number; first_seen: string;
             last_seen: string; evidence_ids: string[] }[];
+  endpoints?: { id: string; host: string; port: number | null; scheme?: string;
+    path: string; method: string; status?: number | null; title?: string;
+    params?: string[]; source?: string; evidence_ids?: string[] }[];
   attack_chain: { objective?: string; report?: string; service?: string;
                   cve?: string; timestamp?: string }[];
   hypotheses: { id?: string; statement?: string; status?: string;
@@ -735,6 +738,9 @@ export function MappingView({ sessions, activeId, onSelect }: {
     return { nodes, edges, width: 1020, height };
   }, [intel, layout]);
 
+  // intel 可能为 null（未选会话/加载失败）；端点表直接消费这一份快照。
+  const endpoints = intel?.endpoints ?? [];
+
   return (
     <>
       <ViewHeader
@@ -745,10 +751,12 @@ export function MappingView({ sessions, activeId, onSelect }: {
       <div className="intel-content">
             {!activeId ? <EmptyHint text="选择一个任务查看资产拓扑" /> : loading ? (
         <EmptyHint text="加载中…" />
-      ) : !graph ? (
+      ) : !graph && !endpoints.length ? (
         <EmptyHint text="暂无测绘资产（先在控制台执行测绘/侦察，或接入外部测绘引擎）" />
       ) : (
         <>
+          {graph && (
+            <>
                     <div className="map-toolbar">
             <select value={layout} onChange={(e) => setLayout(e.target.value as typeof layout)}>
               <option value="grouped">成组思维导图</option>
@@ -778,6 +786,32 @@ export function MappingView({ sessions, activeId, onSelect }: {
               ))}
             </svg>
           </div>
+            </>
+          )}
+          {endpoints.length ? (
+            <section className="dash-card dash-wide">
+              <header>端点（{endpoints.length}）</header>
+              <div className="superadmin-table-wrap">
+                <table className="superadmin-table">
+                  <thead>
+                    <tr><th>方法</th><th>主机</th><th>路径</th><th>状态</th><th>标题</th><th>参数</th></tr>
+                  </thead>
+                  <tbody>
+                    {endpoints.slice(0, 200).map((ep) => (
+                      <tr key={ep.id}>
+                        <td><code>{ep.method}</code></td>
+                        <td>{ep.host}{ep.port ? `:${ep.port}` : ""}</td>
+                        <td><code>{ep.path}</code></td>
+                        <td>{ep.status ?? "—"}</td>
+                        <td>{ep.title || "—"}</td>
+                        <td>{ep.params?.length ? ep.params.join("、") : "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ) : null}
         </>
       )}
       </div>

@@ -3901,8 +3901,9 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
     await _verify_session_owner(session_id, current_user["id"])
     session_file = _sessions_dir / f"{session_id}.json"
     if not session_file.is_file():
-        return {"session_id": session_id, "assets": [], "attack_chain": [],
-                "hypotheses": [], "findings": [], "iocs": [], "verdicts": []}
+        return {"session_id": session_id, "assets": [], "endpoints": [],
+                "attack_chain": [], "hypotheses": [], "findings": [],
+                "iocs": [], "verdicts": []}
 
     def _load():
         try:
@@ -3921,6 +3922,8 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
         "success": mission.get("success"),
         "flag": mission.get("flag"),
         "assets": mission.get("assets") or [],
+        # 端点层：资产之下的具体路径/方法/状态码——测绘视图与发现回连都靠它
+        "endpoints": mission.get("endpoints") or [],
         "attack_chain": mission.get("attack_chain") or [],
         "hypotheses": mission.get("hypotheses") or [],
         "findings": mission.get("findings") or [],

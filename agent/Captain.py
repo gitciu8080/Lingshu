@@ -157,6 +157,9 @@ def create_fast_captain_agent(
             finding_label=f"Fast/{key}",
             extract_signal_facts=key in {"recon", "triage"},
             extract_asset_records=key in {"recon", "triage"},
+            # 攻击报告里的 URL 是端点层最有价值的来源（打过哪个路径、什么状态码）
+            extract_endpoint_records=key in {"recon", "triage", "attack"},
+            default_host=target,
             checkpoint_reason=f"fast_expert_report_{key}",
         )
         flag_match = re.search(

@@ -852,3 +852,132 @@ def extract_verdicts(report: str, *, limit: int = 60) -> list[dict]:
         if len(found) >= limit:
             break
     return found
+
+
+# ── 端点抽取（资产 → 端点层）──
+# 资产台账只回答"哪台机器开了什么端口"，发现回连不到具体 URL。这里从报告里
+# 确定性抽出「协议/主机/端口/方法/路径/状态码/标题/参数」，供端点台账使用。
+# 只认高置信度形态（绝对 URL、METHOD /path），避免把正文里的普通斜杠当端点。
+
+_ENDPOINT_URL_RE = re.compile(
+    r"(?P<scheme>https?)://(?P<host>[A-Za-z0-9][A-Za-z0-9._-]{1,253})"
+    r"(?::(?P<port>\d{1,5}))?"
+    r"(?P<path>/[^\s\"'<>\)\]\}]*)?",
+)
+_ENDPOINT_METHOD_RE = re.compile(
+    r"\b(?P<method>GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+"
+    r"(?P<path>/[^\s\"'<>\)\]\}]*)",
+)
+_ENDPOINT_STATUS_RE = re.compile(r"\[(?P<status>[1-5]\d{2})\]")
+_ENDPOINT_TITLE_RE = re.compile(r"\[(?P<title>[^\[\]]{1,80})\]")
+
+
+def _endpoint_params(path: str) -> list[str]:
+    if "?" not in path:
+        return []
+    query = path.split("?", 1)[1]
+    names: list[str] = []
+    for pair in query.split("&"):
+        name = pair.split("=", 1)[0].strip()
+        if name and name not in names:
+            names.append(name)
+    return names[:40]
+
+
+_FILE_SUFFIXES = frozenset({
+    "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "jar", "apk", "dex",
+    "png", "jpg", "jpeg", "gif", "bmp", "pdf", "docx", "doc", "xlsx", "pptx",
+    "txt", "md", "json", "csv", "log", "bin", "elf", "exe", "dll", "so",
+    "pcap", "pcapng", "e01", "raw", "dmp", "vmdk", "iso", "py", "sh",
+})
+
+
+def _host_looks_valid(host: str, *, reject_file_names: bool = False) -> bool:
+    host = (host or "").strip()
+    if not host:
+        return False
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}", host):
+        return False
+    # challenge.zip 这种附件名同样满足域名形态；只在兜底主机（任务目标）上
+    # 排除常见文件后缀——报告里的绝对 URL 是显式主机，不受此限。
+    if reject_file_names and host.rsplit(".", 1)[1].lower() in _FILE_SUFFIXES:
+        return False
+    return True
+
+
+def extract_endpoints(
+    reports: list[str],
+    *,
+    default_host: str = "",
+    limit: int = 200,
+) -> list[dict]:
+    """从报告文本中抽取端点记录（按 host/port/method/path 去重）。
+
+    Args:
+        default_host: 相对路径（``METHOD /path``）缺主机时使用——单目标任务的
+            目标主机。不像主机的值（附件名、目录）会被忽略。
+    """
+    found: list[dict] = []
+    seen: set[tuple[str, int | None, str, str]] = set()
+    fallback_host = (
+        default_host.strip().lower()
+        if _host_looks_valid(default_host, reject_file_names=True)
+        else ""
+    )
+
+    def _add(
+        host: str, port: int | None, path: str, method: str,
+        scheme: str, status: int | None, title: str,
+    ) -> None:
+        host = host.strip().lower()
+        if not _host_looks_valid(host):
+            return
+        path = (path or "/").split("#", 1)[0][:600] or "/"
+        method = (method or "GET").upper()
+        key = (host, port, method, path)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append({
+            "host": host,
+            "port": port,
+            "scheme": scheme or "http",
+            "path": path,
+            "method": method,
+            "status": status,
+            "title": title[:200],
+            "params": _endpoint_params(path),
+        })
+
+    for report in reports:
+        for line in str(report or "").splitlines():
+            status_match = _ENDPOINT_STATUS_RE.search(line)
+            status = int(status_match.group("status")) if status_match else None
+            title = ""
+            if status_match:
+                # httpx/gobuster 惯例：状态码后的第一个方括号是页面标题
+                tail = line[status_match.end():]
+                title_match = _ENDPOINT_TITLE_RE.search(tail)
+                if title_match:
+                    candidate = title_match.group("title").strip()
+                    if candidate and not candidate.isdigit():
+                        title = candidate
+
+            for match in _ENDPOINT_URL_RE.finditer(line):
+                port = int(match.group("port")) if match.group("port") else None
+                _add(
+                    match.group("host"), port, match.group("path") or "/",
+                    "GET", match.group("scheme"), status, title,
+                )
+
+            for match in _ENDPOINT_METHOD_RE.finditer(line):
+                _add(
+                    fallback_host, None, match.group("path"),
+                    match.group("method"), "http", status, title,
+                )
+
+            if len(found) >= limit:
+                return found[:limit]
+    return found[:limit]

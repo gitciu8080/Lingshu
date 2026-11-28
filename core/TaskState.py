@@ -239,6 +239,30 @@ class AssetRecord:
 
 
 @dataclass
+class EndpointRecord:
+    """资产上的一个可访问端点：路径 + 方法 + 观测到的响应特征。
+
+    资产台账回答"哪台机器开了什么端口"，端点台账回答"这台机器的哪个路径值得
+    打、怎么打、打完之后响应是什么"。没有这一层，报告里的发现就回连不到具体
+    URL，测绘视图也只能画主机图。
+    """
+
+    id: str
+    host: str
+    port: int | None = None
+    scheme: str = "http"
+    path: str = "/"
+    method: str = "GET"
+    status: int | None = None
+    title: str = ""
+    params: list[str] = field(default_factory=list)
+    source: str = ""
+    evidence_ids: list[str] = field(default_factory=list)
+    first_seen: str = field(default_factory=_now)
+    last_seen: str = field(default_factory=_now)
+
+
+@dataclass
 class AttemptRecord:
     """一次高层行动（Recon/Attack/Reverse）的结构化执行记录。"""
 
@@ -422,6 +446,7 @@ class MissionState:
     action_history: list[ActionRecord] = field(default_factory=list)
     failed_paths: list[FailedPathRecord] = field(default_factory=list)
     assets: list[AssetRecord] = field(default_factory=list)
+    endpoints: list[EndpointRecord] = field(default_factory=list)
     # T3 冷事实摘要（20261116，移植自 ARTEX 冷图压缩）：叠加投影——facts
     # 列表永不删改，digest 覆盖水位单调推进；热层只展示未被 digest 覆盖的
     # 近期事实，旧事实的要点进入 historical_context.facts_digest。
@@ -793,6 +818,98 @@ class MissionState:
             service=asset.service, source=asset.source,
         )
         return asset
+
+    def add_endpoint(
+        self,
+        host: str,
+        *,
+        path: str = "/",
+        method: str = "GET",
+        port: int | None = None,
+        scheme: str = "http",
+        status: int | None = None,
+        title: str = "",
+        params: list[str] | None = None,
+        source: str = "",
+        evidence_ids: list[str] | None = None,
+    ) -> EndpointRecord:
+        """登记端点；按 (host, port, method, path) 唯一——重复观测只刷新
+        last_seen 并合并标题/状态/参数/证据引用。"""
+        normalized_host = str(host or "").strip().lower()
+        if not normalized_host:
+            raise ValueError("Endpoint host 不能为空")
+        normalized_path = str(path or "/").strip() or "/"
+        if not normalized_path.startswith("/"):
+            normalized_path = "/" + normalized_path
+        normalized_method = str(method or "GET").strip().upper()[:10]
+        try:
+            normalized_port = int(port) if port is not None else None
+        except (TypeError, ValueError):
+            normalized_port = None
+        valid_evidence = {item.id for item in self.evidence_records}
+        refs = [
+            item for item in dict.fromkeys(evidence_ids or [])
+            if item in valid_evidence
+        ]
+        normalized_params = list(dict.fromkeys(
+            str(item).strip() for item in (params or []) if str(item).strip()
+        ))[:40]
+
+        existing = next(
+            (
+                item for item in self.endpoints
+                if item.host == normalized_host
+                and item.port == normalized_port
+                and item.method == normalized_method
+                and item.path == normalized_path
+            ),
+            None,
+        )
+        if existing is not None:
+            existing.last_seen = _now()
+            changed = False
+            if status is not None and status != existing.status:
+                existing.status = int(status)
+                changed = True
+            if title and title != existing.title:
+                existing.title = str(title)[:200]
+                changed = True
+            for param in normalized_params:
+                if param not in existing.params:
+                    existing.params.append(param)
+                    changed = True
+            for ref in refs:
+                if ref not in existing.evidence_ids:
+                    existing.evidence_ids.append(ref)
+                    changed = True
+            if changed:
+                self.record(
+                    "Orchestrator", "endpoint_updated",
+                    endpoint_id=existing.id, host=existing.host,
+                    path=existing.path, method=existing.method,
+                )
+            return existing
+
+        endpoint = EndpointRecord(
+            id=f"ep{len(self.endpoints) + 1}",
+            host=normalized_host,
+            port=normalized_port,
+            scheme=str(scheme or "http")[:10],
+            path=normalized_path[:600],
+            method=normalized_method,
+            status=int(status) if status is not None else None,
+            title=str(title or "")[:200],
+            params=normalized_params,
+            source=str(source or "")[:120],
+            evidence_ids=refs,
+        )
+        self.endpoints.append(endpoint)
+        self.record(
+            "Orchestrator", "endpoint_added",
+            endpoint_id=endpoint.id, host=endpoint.host, port=endpoint.port,
+            method=endpoint.method, path=endpoint.path, source=endpoint.source,
+        )
+        return endpoint
 
     def add_hypothesis(
         self,
@@ -1203,6 +1320,10 @@ class MissionStore:
         merged["assets"] = [
             item if isinstance(item, AssetRecord) else AssetRecord(**item)
             for item in merged.get("assets") or []
+        ]
+        merged["endpoints"] = [
+            item if isinstance(item, EndpointRecord) else EndpointRecord(**item)
+            for item in merged.get("endpoints") or []
         ]
         merged["evidence_records"] = [
             item if isinstance(item, EvidenceRecord) else EvidenceRecord(**item)
