@@ -1,14 +1,14 @@
 /* 灵枢情报视图：导航栏 / 仪表板 / 资产管理 / 威胁建模 / 资产测绘。
    数据源：/api/dashboard 与 /api/session/{id}/intel；图表全部内联 SVG。 */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ChevronLeft, ChevronRight, Crosshair, Database, FileText, Gauge, LayoutDashboard, LogOut, Menu, Moon, Network, Radar, Search, Settings, ShieldAlert, Sparkles, Sun, Target, TrendingUp, UserCog, Wrench } from "lucide-react";
+import { Activity, ChevronLeft, ChevronRight, Crosshair, Database, FileText, Gauge, LayoutDashboard, LogOut, Menu, Moon, Network, Radar, RadioTower, Search, Settings, ShieldAlert, Sparkles, Sun, Target, TrendingUp, UserCog, Wrench } from "lucide-react";
 import { api, auth, Session, stream } from "./api";
 import lightLogo from "./logo2.png";
 import darkLogo from "./logored.png";
 
 export type IntelView =
-  | "console" | "dashboard" | "assets" | "threats" | "mapping" | "reports"
-  | "agent_settings" | "settings" | "tooling" | "knowledge";
+  | "console" | "dashboard" | "assets" | "threats" | "mapping" | "c2"
+  | "reports" | "agent_settings" | "settings" | "tooling" | "knowledge";
 
 /* ── 导航栏 ── */
 
@@ -18,6 +18,7 @@ const NAV_ITEMS: { id: IntelView; label: string; icon: typeof Gauge }[] = [
   { id: "assets", label: "资产管理", icon: Database },
   { id: "threats", label: "威胁建模", icon: ShieldAlert },
   { id: "mapping", label: "资产测绘", icon: Network },
+  { id: "c2", label: "C2 作战台", icon: RadioTower },
   { id: "reports", label: "发现与报告", icon: FileText },
   { id: "agent_settings", label: "Agent 设置", icon: UserCog },
   { id: "settings", label: "用户与系统设置", icon: Settings },
@@ -1055,6 +1056,189 @@ export function MappingView({ sessions, activeId, onSelect }: {
         </>
       )}
       </div>
+      </div>
+    </>
+  );
+}
+
+/* ── C2 作战台 ── */
+
+type C2Overview = Awaited<ReturnType<typeof api.sessionC2>>;
+
+export function C2View({ sessions, activeId, onSelect }: {
+  sessions: Session[]; activeId: string; onSelect: (id: string) => void;
+}) {
+  const [data, setData] = useState<C2Overview | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [tick, setTick] = useState(0);
+  const activeSession = sessions.find((item) => item.id === activeId);
+
+  useEffect(() => {
+    if (!activeId) { setData(null); return; }
+    let cancelled = false;
+    setLoading(true);
+    api.sessionC2(activeId)
+      .then((value) => { if (!cancelled) setData(value); })
+      .catch(() => { if (!cancelled) setData(null); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [activeId, tick]);
+
+  // msfrpcd 是外部进程，作业/会话变化不走 Agent SSE；授权后每 15 秒刷新一次。
+  useEffect(() => {
+    if (!activeId || !data?.approved) return;
+    const timer = window.setInterval(() => setTick((value) => value + 1), 15000);
+    return () => window.clearInterval(timer);
+  }, [activeId, data?.approved]);
+
+  const toggleConsent = async (grant: boolean) => {
+    if (!activeId || busy) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      await api.c2Consent(activeId, grant);
+      setTick((value) => value + 1);
+      setNotice(grant ? "已授权 C2：Agent 现在可以启动监听器与会话操作。" : "已撤销 C2 授权。");
+    } catch (err) {
+      setNotice(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const status = data?.status;
+  const jobs = status?.jobs ?? [];
+  const c2sessions = status?.sessions ?? [];
+  const actions = data?.actions ?? [];
+
+  return (
+    <>
+      <ViewHeader title="C2 作战台" sub="COMMAND & CONTROL / METASPLOIT RPC" />
+      <div className="intel-layout">
+        <SessionListPanel sessions={sessions} activeId={activeId} onSelect={onSelect} />
+        <div className="intel-content">
+          {!activeId ? <EmptyHint text="选择一个任务查看 C2 状态" /> : loading ? (
+            <EmptyHint text="加载中…" />
+          ) : (
+            <>
+              <section className="dash-card dash-wide">
+                <header>操作员授权</header>
+                <div className="dash-stats">
+                  <article className="dash-stat">
+                    <RadioTower size={16} />
+                    <b>{data?.approved ? "已授权" : "未授权"}</b>
+                    <span>C2 通道</span>
+                  </article>
+                  <article className="dash-stat">
+                    <Target size={16} />
+                    <b>{jobs.length}</b>
+                    <span>监听作业</span>
+                  </article>
+                  <article className="dash-stat">
+                    <Crosshair size={16} />
+                    <b>{c2sessions.length}</b>
+                    <span>活动会话</span>
+                  </article>
+                </div>
+                <p className="mini muted">
+                  C2 需要两层授权：任务已通过利用审批，并且操作员在这里显式授权。
+                  Agent 无法自行授权；未授权时它的 C2 动作会被确定性拒绝。
+                  {data?.approval_decision ? ` 最近决定：${data.approval_decision}` : ""}
+                  {data?.approval_resolved_at ? `（${data.approval_resolved_at.slice(0, 19).replace("T", " ")}）` : ""}
+                </p>
+                <div className="map-toolbar">
+                  <button type="button" className="quiet-button" disabled={busy}
+                    onClick={() => void toggleConsent(true)}>
+                    {data?.approved ? "重新确认授权" : "授权 C2"}
+                  </button>
+                  <button type="button" className="quiet-button" disabled={busy || !data?.approved}
+                    onClick={() => void toggleConsent(false)}>
+                    撤销授权
+                  </button>
+                  <button type="button" className="quiet-button"
+                    onClick={() => setTick((value) => value + 1)}>
+                    刷新状态
+                  </button>
+                  {activeSession?.is_live ? <span className="chip">任务运行中</span> : null}
+                </div>
+                {notice ? <p className="mini">{notice}</p> : null}
+              </section>
+
+              <section className="dash-card dash-wide">
+                <header>msfrpcd 状态</header>
+                {status?.available ? (
+                  <>
+                    <p className="mini muted">
+                      RPC 在线 · 版本 {status.version || "未知"}
+                      {data?.approved ? " · 每 15 秒刷新" : " · 授权后展示会话"}
+                    </p>
+                    <div className="superadmin-table-wrap">
+                      <table className="superadmin-table">
+                        <thead>
+                          <tr><th>作业 ID</th><th>监听器</th><th>会话</th></tr>
+                        </thead>
+                        <tbody>
+                          {jobs.length ? jobs.map((job) => (
+                            <tr key={job.id}><td><code>{job.id}</code></td><td colSpan={2}>{job.name}</td></tr>
+                          )) : (
+                            <tr><td colSpan={3} className="mini muted">没有监听作业</td></tr>
+                          )}
+                          {c2sessions.map((item) => (
+                            <tr key={`s-${item.id}`}>
+                              <td><code>{item.id}</code></td>
+                              <td>{item.via || "—"}</td>
+                              <td>
+                                {item.type} @ {item.host}
+                                {item.info ? ` · ${item.info}` : ""}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                ) : (
+                  <p className="mini muted">
+                    {status?.error || "msfrpcd 未就绪"}。启动方式：
+                    <code>msfrpcd -S -n -f -U msf -P &lt;password&gt;</code>，
+                    并配置 <code>LINGSHU_MSF_RPC_PASSWORD</code> 与
+                    <code> LINGSHU_MSF_RPC_URL</code>（默认 https://127.0.0.1:55553/api/）。
+                  </p>
+                )}
+              </section>
+
+              <section className="dash-card dash-wide">
+                <header>动作历史（{actions.length}）</header>
+                {actions.length ? (
+                  <div className="superadmin-table-wrap">
+                    <table className="superadmin-table">
+                      <thead>
+                        <tr><th>动作</th><th>目标 / 会话</th><th>命令</th><th>产物</th></tr>
+                      </thead>
+                      <tbody>
+                        {[...actions].reverse().map((item, index) => (
+                          <tr key={`${item.action}-${index}`}>
+                            <td><code>{item.action}</code></td>
+                            <td>{item.target || item.host || item.session_id || item.job_id || "—"}</td>
+                            <td className="ellip" title={item.command || ""}>{item.command || "—"}</td>
+                            <td className="ellip" title={item.path || ""}>{item.path || "—"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="empty-note">
+                    还没有 C2 动作。授权后可在控制台让 Orchestrator 使用 c2 工具；
+                    每个动作都会写入审计链并出现在这里。
+                  </p>
+                )}
+              </section>
+            </>
+          )}
+        </div>
       </div>
     </>
   );

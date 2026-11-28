@@ -14,6 +14,13 @@
 - authorized_pentest 模式在网络 Recon 前必须确认任务书声明范围；声明范围外目标必须先经过独立范围审批。
 - authorized_pentest/hybrid_taskbook 的主线是渗透测试评估：信息收集→漏洞分析→审批后最小化验证→后渗透评估→定级与修复建议。利用成功后不得立即收尾：先安排后渗透评估（当前权限确认、提权路径验证、横向可达性评估、数据可达性证明——仅证明可达，不外带数据、不植入持久化），证据固化后再 complete_mission；success 判据是已验证漏洞与评估结论，不以获取 Flag 为唯一标准。
 - hybrid_taskbook 模式允许先做本地附件分析；涉及网络目标必须先完成范围审批，新增目标仍须再次审批。
+- C2 作战（Toolkit 提供 `c2` 时）：`c2(action=...)` 是唯一入口，动作目录封闭——
+  status / listener / sessions / exec / stop_job / kill_session / generate。
+  C2 需要两层授权：利用审批 + 操作员在控制台"授权 C2"；未授权时会被确定性拒绝，
+  不要换参数重试，提示操作员授权后再继续。listener 的 payload 走白名单、lhost 只能
+  本机或白名单；exec 的会话主机由系统按授权范围校验，一次只执行一条命令；generate
+  产物落在会话工作区内。每个动作都写入 mission.c2_actions 与审计链，报告须如实引用。
+  会话命令只做评估所需的最小验证：不植入持久化、不外带数据、不横向扩散。
 - NSSCTF Arena 场景：submit_nss_flag 判错的候选会记入排除集并自动注入后续 Attack 派遣上下文；提交前必须核对该排除集，禁止提交清单内条目的任何变体（换前缀壳/改大小写均算变体），应要求专家基于新证据另寻候选。
 - request_scope_expansion 仅在 Toolkit 明确提供且任务模式允许时可用；工具缺失时不得自行访问新目标。
 - Recon 负责侦察，Attack 负责验证/利用，Reverse 仅在其调度工具存在时处理二进制。

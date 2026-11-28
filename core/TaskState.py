@@ -400,6 +400,14 @@ class MissionState:
     containment_approved: bool = False
     containment_actions: list[dict[str, Any]] = field(default_factory=list)
 
+    # C2 同意（M4）：C2 权限比单次利用更大（监听器、会话命令、载荷生成），
+    # 因此在 exploitation_approved 之外再要一次操作员显式授权。同样只能由
+    # 操作员经 POST /api/session/{id}/c2-consent 置位，Agent 无写入工具。
+    c2_approved: bool = False
+    c2_approval_decision: str = ""
+    c2_approval_resolved_at: str = ""
+    c2_actions: list[dict[str, Any]] = field(default_factory=list)
+
     # 审批展示与恢复不能只依赖布尔值：false 可能表示从未申请、等待中、
     # 已拒绝或要求补侦。显式状态作为权威运行态随 Mission JSON 持久化。
     exploitation_approval_status: str = "not_requested"

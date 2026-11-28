@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from collections.abc import Callable
 from datetime import datetime
@@ -14,6 +15,40 @@ from typing import Any
 
 # 始终放行的本机地址
 _ALWAYS_ALLOWED = frozenset({"127.0.0.1", "::1", "0.0.0.0"})
+
+# 工具参数扫描：这些键名声明了"目标"，值直接纳入范围判定。
+_HOST_ARG_KEYS = frozenset({
+    "host", "hostname", "url", "uri", "target", "address", "lhost", "rhost", "ip",
+})
+_URL_RE = re.compile(r"https?://([^/\s:]+)", re.IGNORECASE)
+_IP_PORT_RE = re.compile(r"((?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?")
+
+
+def _iter_strings(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_strings(item)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def _normalize_host_value(value: str) -> str:
+    """把 URL / 主机:端口 / 裸主机统一成主机部分（用于拒绝信息展示）。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0].rsplit("@", 1)[-1]
+    if text.startswith("["):
+        end = text.find("]")
+        return text[1:end] if end > 0 else ""
+    if text.count(":") == 1:
+        text = text.split(":", 1)[0]
+    return text.strip()
 
 
 class ScopeRegistry:
@@ -109,6 +144,39 @@ class ScopeRegistry:
             if self.is_ip_allowed(candidate):
                 return True
         return False
+
+    def arguments_out_of_scope(self, arguments: dict[str, Any]) -> list[str]:
+        """工具参数里不在授权范围内的主机（供权限钩子 fail-closed）。
+
+        用于外部工具（AntSword MCP 等）的 check_permissions：这类工具此前只
+        校验 ``exploitation_approved``，URL 目标从不经过范围注册表——已批准
+        的任务可以把 shell 指向任意主机。这里扫 URL、``ip:port`` 与显式目标
+        字段；没有目标参数的工具（如 shell_list）返回空列表，不误伤。
+        """
+        candidates: list[str] = []
+        for key, value in (arguments or {}).items():
+            if (
+                str(key).lower() in _HOST_ARG_KEYS
+                and isinstance(value, str)
+                and value.strip()
+            ):
+                candidates.append(value.strip())
+        for value in (arguments or {}).values():
+            for text in _iter_strings(value):
+                for match in _URL_RE.finditer(text):
+                    candidates.append(match.group(1))
+                ip_port = _IP_PORT_RE.fullmatch(text.strip())
+                if ip_port:
+                    candidates.append(ip_port.group(1))
+        hosts = {
+            normalized for normalized in (
+                _normalize_host_value(item) for item in candidates
+            )
+            if normalized
+        }
+        return sorted(
+            host for host in hosts if not self.is_target_allowed(host)
+        )
 
     def snapshot(self) -> dict[str, Any]:
         """当前授权范围快照（用于持久化 / SSE 推送）。"""

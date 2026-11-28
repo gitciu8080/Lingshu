@@ -44,7 +44,7 @@ import { toast } from "sonner";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { accountStream, api, auth, Event, ManagedProvider, ModelApiConfig, ModelApiConfigInput, ModelProviderOption, PlatformUsageSummary, ProviderCatalogEntry, PythonEnvironmentStatus, Session, stream, SystemUser, ToolStatus } from "./api";
-import { DashboardView, AssetsView, ThreatsView, MappingView, ReportsView, NavRail, type IntelView } from "./IntelViews";
+import { DashboardView, AssetsView, ThreatsView, MappingView, C2View, ReportsView, NavRail, type IntelView } from "./IntelViews";
 import { ProviderWizardDialog } from "./ProviderWizard";
 import UserSettingsPage, { AgentSettingsView, UsageDayPicker, UsageGroupTable, UsageStatCards } from "./UserSettings";
 import OnboardingWizard, { onboardingResumeStep } from "./OnboardingWizard";
@@ -3798,6 +3798,9 @@ function ConsoleApp() {
           )}
           {view === "mapping" && (
             <MappingView sessions={sessions} activeId={intelSession || active} onSelect={setIntelSession} />
+          )}
+          {view === "c2" && (
+            <C2View sessions={sessions} activeId={intelSession || active} onSelect={setIntelSession} />
           )}
           {view === "reports" && (
             <ReportsView sessions={sessions} activeId={intelSession || active} onSelect={setIntelSession} />

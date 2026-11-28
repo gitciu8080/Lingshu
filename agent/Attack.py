@@ -145,6 +145,7 @@ async def _connect_antsword_mcp(
     timeout: int,
     exploitation_approved: Callable[[], bool] | None = None,
     enabled_tools: tuple[str, ...] | None = None,
+    scope_registry: ScopeRegistry | None = None,
 ) -> tuple[MCPClient, list]:
     """连接 API 托管的 AntSword SSE MCP，并注册本轮完整工具集。"""
     selected_tools = tuple(enabled_tools) if enabled_tools is not None else _ANTSWORD_TOOLS
@@ -187,6 +188,21 @@ async def _connect_antsword_mcp(
             _short_name: str = short_name,
             **_kwargs,
         ) -> PermissionDecision:
+            # 范围闸门先于一切：AntSword 此前只校验 exploitation_approved，
+            # URL 目标从不经过 ScopeRegistry——已批准的任务可以把 shell 指向
+            # 任意主机。参数里的 URL/IP 一律 fail-closed。
+            if scope_registry is not None:
+                out_of_scope = scope_registry.arguments_out_of_scope(
+                    {"positional": list(_args), **_kwargs},
+                )
+                if out_of_scope:
+                    return PermissionDecision(
+                        behavior=PermissionBehavior.DENY,
+                        message=(
+                            "目标不在授权范围内，已拒绝: "
+                            + ", ".join(out_of_scope)
+                        ),
+                    )
             if _short_name in _ANTSWORD_READ_ONLY_TOOLS:
                 return PermissionDecision(
                     behavior=PermissionBehavior.ALLOW,
@@ -424,6 +440,7 @@ async def create_attack_agent(
                 timeout,
                 exploitation_approved,
                 selected_antsword_tools,
+                scope_registry=scope_registry,
             )
         except Exception as exc:  # AntSword 不可用不应让非 WebShell 任务整体失败
             logger.warning("Attack 未能接入 AntSword MCP: %s", exc)

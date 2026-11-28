@@ -4187,6 +4187,103 @@ async def grant_containment_consent(
     return {"session_id": session_id, "containment_approved": bool(grant)}
 
 
+@app.post("/api/session/{session_id}/c2-consent")
+async def grant_c2_consent(
+    session_id: str,
+    grant: bool = True,
+    current_user: dict = Depends(get_current_user),
+):
+    """操作员授权/撤销 C2（红队通道）。
+
+    C2 权限比单次利用更大（监听器、会话命令、载荷生成），所以在
+    exploitation_approved 之外再要一次显式同意。Agent 没有任何工具能写
+    ``c2_approved``；进程内登记让运行中的任务立即生效，同时写回 Mission JSON。
+    """
+    from Tools import C2 as c2_channel
+
+    await _verify_session_owner(session_id, current_user["id"])
+    session_file = _sessions_dir / f"{session_id}.json"
+    if not session_file.is_file():
+        raise HTTPException(status_code=404, detail="任务状态文件不存在")
+
+    def _apply() -> bool:
+        store = MissionStore(session_file)
+        mission = store.load()
+        if mission is None:
+            return False
+        mission.c2_approved = bool(grant)
+        mission.c2_approval_decision = (
+            "操作员授权 C2 作战" if grant else "操作员撤销 C2 授权"
+        )
+        mission.c2_approval_resolved_at = datetime.now().astimezone().isoformat()
+        mission.record(
+            "operator",
+            "c2_consent_granted" if grant else "c2_consent_revoked",
+            approved_by=int(current_user["id"]),
+        )
+        store.save(mission)
+        return True
+
+    if not await asyncio.to_thread(_apply):
+        raise HTTPException(status_code=404, detail="任务状态不可读")
+    if grant:
+        c2_channel.grant_consent(session_id)
+    else:
+        c2_channel.revoke_consent(session_id)
+    # 运行中的任务持有内存里的 MissionState：只写 JSON 会在 Agent 下一次
+    # store.save 时被旧实例覆盖。常驻容器在表里时直接把授权同步进权威实例。
+    resident = _resident.get(session_id)
+    live_mission = getattr(
+        getattr(getattr(resident, "runner", None), "runtime", None), "mission", None,
+    )
+    if live_mission is not None:
+        live_mission.c2_approved = bool(grant)
+        live_mission.c2_approval_decision = (
+            "操作员授权 C2 作战" if grant else "操作员撤销 C2 授权"
+        )
+        live_mission.c2_approval_resolved_at = (
+            datetime.now().astimezone().isoformat()
+        )
+        try:
+            await asyncio.to_thread(
+                resident.runner.runtime.store.save, live_mission,
+            )
+        except Exception:  # noqa: BLE001 - 同步失败不阻断授权响应
+            logger.exception("C2 授权同步到常驻任务失败: %s", session_id)
+    return {"session_id": session_id, "c2_approved": bool(grant)}
+
+
+@app.get("/api/session/{session_id}/c2")
+async def get_session_c2(
+    session_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """C2 控制台数据：授权状态、动作历史与 msfrpcd 实时状态。"""
+    from Tools import C2 as c2_channel
+
+    await _verify_session_owner(session_id, current_user["id"])
+    session_file = _sessions_dir / f"{session_id}.json"
+    if not session_file.is_file():
+        raise HTTPException(status_code=404, detail="任务状态文件不存在")
+
+    def _load() -> dict[str, Any]:
+        try:
+            return json.loads(session_file.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return {}
+
+    mission = await asyncio.to_thread(_load)
+    status = await c2_channel.status()
+    return {
+        "session_id": session_id,
+        "approved": bool(mission.get("c2_approved")),
+        "approval_decision": mission.get("c2_approval_decision") or "",
+        "approval_resolved_at": mission.get("c2_approval_resolved_at") or "",
+        "actions": mission.get("c2_actions") or [],
+        "status": status,
+    }
+
+
 @app.get("/api/session/{session_id}/intel")
 async def get_session_intel(session_id: str, current_user: dict = Depends(get_current_user)):
     """会话情报视图数据：资产台账 / 攻击链 / 假设 / 发现 / IOC / 等保判定。"""
@@ -4197,6 +4294,7 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
                 "observers": [],
                 "attempts": [], "containment_approved": False,
                 "containment_actions": [],
+                "c2_approved": False, "c2_actions": [],
                 "attack_chain": [], "hypotheses": [], "findings": [],
                 "iocs": [], "verdicts": []}
 
@@ -4226,6 +4324,9 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
         # 处置通道：操作员授权状态与已执行的处置动作（蓝队）
         "containment_approved": bool(mission.get("containment_approved")),
         "containment_actions": mission.get("containment_actions") or [],
+        # C2（红队）：操作员授权状态与动作历史；实时作业/会话走 /c2
+        "c2_approved": bool(mission.get("c2_approved")),
+        "c2_actions": mission.get("c2_actions") or [],
         "attack_chain": mission.get("attack_chain") or [],
         "hypotheses": mission.get("hypotheses") or [],
         "findings": mission.get("findings") or [],

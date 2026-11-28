@@ -541,6 +541,31 @@ export const api = {
       `/api/session/${encodeURIComponent(id)}/containment-consent?grant=${grant}`,
       { method: "POST" },
     ),
+  sessionC2: (id: string) =>
+    request<{
+      session_id: string;
+      approved: boolean;
+      approval_decision: string;
+      approval_resolved_at: string;
+      actions: {
+        action: string; host?: string; session_id?: string; job_id?: string;
+        path?: string; command?: string; output_chars?: number;
+        target?: string;
+      }[];
+      status: {
+        available: boolean; error?: string; version?: string;
+        jobs?: { id: string; name: string }[];
+        sessions?: {
+          id: string; type: string; host: string; peer: string;
+          via: string; payload: string; info: string;
+        }[];
+      };
+    }>(`/api/session/${encodeURIComponent(id)}/c2`),
+  c2Consent: (id: string, grant: boolean) =>
+    request<{ session_id: string; c2_approved: boolean }>(
+      `/api/session/${encodeURIComponent(id)}/c2-consent?grant=${grant}`,
+      { method: "POST" },
+    ),
   remove: (id: string) =>
     request(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" }),
   approval: (id: string) =>
