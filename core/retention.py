@@ -299,6 +299,9 @@ def reconcile_orphan_sessions(
     from core import session_store
 
     running = set(running_session_ids or set())
+    # idle 表达"任务终态但常驻容器还活着"；进程重启后容器必然消失，必须先
+    # 收敛回终态，否则 idle 不是终态、工作区保留策略永远不会清理它们。
+    idle_settled = 0 if dry_run else session_store.mark_idle_sessions_settled()
     facts = session_store.session_retention_facts()
     targets: list[str] = []
     for fact in facts:
@@ -317,6 +320,7 @@ def reconcile_orphan_sessions(
         "dry_run": dry_run,
         "scanned": len(facts),
         "interrupted": len(targets),
+        "idle_settled": idle_settled,
         "session_ids": targets[:20],
     }
 

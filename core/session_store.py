@@ -894,6 +894,55 @@ def vacuum() -> None:
 
 
 @_retry_locked_write
+def mark_session_idle(session_id: str) -> bool:
+    """把会话投影标为 idle（任务终态但常驻容器仍存活）。
+
+    必须绕过 ``_merge_terminal_fields``：idle 的 rank 是 0，会被"已完成"守卫
+    直接剥掉。这是与 ``mark_session_reopened`` 同类的受控例外——阶段和成败
+    保持终态值不动，只有运行态变化（当前没有任务在跑，但容器还热着）。
+
+    idle 不是终态：工作区保留策略与 TTL 回收都依赖这一点。进程重启后
+    ``reconcile_mission_states`` 会按 Mission JSON 把它收敛回终态。
+    """
+    conn = get_db()
+    try:
+        cursor = conn.execute(
+            "UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?",
+            (datetime.now().isoformat(), session_id),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0) > 0
+    finally:
+        conn.close()
+
+
+@_retry_locked_write
+def mark_idle_sessions_settled() -> int:
+    """进程启动时把残留的 idle 收敛为终态（没有容器能跨越进程重启）。
+
+    映射规则以 phase 为准：completed/failed/cancelled 各自归位；phase 还没到
+    终态（取消于中途）归 interrupted，交给恢复入口继续。不刷新 updated_at——
+    这是启动收敛，不是用户活动。
+    """
+    conn = get_db()
+    try:
+        cursor = conn.execute(
+            """UPDATE sessions
+                  SET status = CASE phase
+                        WHEN 'completed' THEN 'completed'
+                        WHEN 'failed' THEN 'failed'
+                        WHEN 'cancelled' THEN 'cancelled'
+                        ELSE 'interrupted'
+                       END
+                WHERE status = 'idle'"""
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0)
+    finally:
+        conn.close()
+
+
+@_retry_locked_write
 def mark_session_reopened(
     session_id: str,
     *,

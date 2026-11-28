@@ -277,6 +277,34 @@ class ReconcileOrphanSessionsTest(_RetentionFixture):
         self.assertEqual(facts["s-broken"]["phase"], "failed")
 
 
+class IdleRetentionTest(_RetentionFixture):
+    """idle（容器还热着）不是终态：工作区必须受保护，重启收敛后才可清理。"""
+
+    def test_idle_workspace_is_protected(self) -> None:
+        self.make_session("s-idle", status="idle", phase="completed")
+        self.make_workspace("s-idle")
+
+        report = retention.prune_session_workspaces(self.root, config=self.config())
+
+        self.assertEqual(report.staged, 0)
+        self.assertEqual(report.skipped_protected, 1)
+        self.assertTrue((self.root / "sessions" / "u1" / "s-idle").exists())
+
+    def test_startup_settle_releases_idle_for_pruning(self) -> None:
+        self.make_session("s-idle", status="idle", phase="completed")
+        self.make_workspace("s-idle")
+
+        result = retention.reconcile_orphan_sessions()
+
+        self.assertGreaterEqual(result["idle_settled"], 1)
+        self.assertEqual(
+            session_store.get_session("s-idle")["status"], "completed",
+            "进程重启后容器不存在，idle 必须收敛回终态",
+        )
+        report = retention.prune_session_workspaces(self.root, config=self.config())
+        self.assertEqual(report.staged, 1, "收敛后应重新纳入保留策略")
+
+
 class ArchiveSessionMessagesTest(_RetentionFixture):
     def _seed(self) -> None:
         self.make_session("s-old", status="completed", phase="completed")

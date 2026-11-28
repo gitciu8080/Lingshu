@@ -550,7 +550,10 @@ export const api = {
   dashboard: () =>
     request<{ total: number; by_status: Record<string, number>;
       by_mode: Record<string, number>;
-      by_mission: Record<string, number>; recent: { id: string; title: string;
+      by_mission: Record<string, number>;
+      idle_outcomes: Record<string, number>;
+      settled_completed: number;
+      recent: { id: string; title: string;
       target: string; status: string; created_at: string; run_mode: string }[];
       assets_total: number; mlps_verdicts: number;
       success_rate: number | null;

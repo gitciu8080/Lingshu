@@ -200,6 +200,8 @@ type DashboardData = {
   by_status: Record<string, number>;
   by_mode: Record<string, number>;
   by_mission: Record<string, number>;
+  idle_outcomes: Record<string, number>;
+  settled_completed: number;
   recent: { id: string; title: string; target: string; status: string;
             created_at: string; run_mode: string;
             phase?: string; success?: boolean | null }[];
@@ -263,13 +265,16 @@ const MODE_LABELS: Record<string, string> = {
 const STATUS_COLORS: Record<string, string> = {
   completed: "var(--orchestrator)", failed: "var(--attack)",
   running: "var(--recon)", active: "var(--recon)",
+  idle: "var(--scout, var(--recon))",
   interrupted: "var(--dim)",
   cancelled: "var(--dim)", pending: "var(--dim)",
 };
+// idle：任务已终态、常驻容器还热着——没有任务在跑，下一条消息可直接续跑。
 // interrupted：进程重启时被收敛的会话——没有进程在跑，但 phase 未终态，可恢复。
 const STATUS_LABELS: Record<string, string> = {
   completed: "已完成", failed: "已失败", cancelled: "已取消",
-  active: "进行中", running: "进行中", interrupted: "已中断", pending: "等待中",
+  active: "进行中", running: "进行中", idle: "空闲（热）",
+  interrupted: "已中断", pending: "等待中",
 };
 
 export function DashboardView({ onOpenSession }: { onOpenSession: (id: string) => void }) {
@@ -285,7 +290,7 @@ export function DashboardView({ onOpenSession }: { onOpenSession: (id: string) =
   const modeMax = Math.max(1, ...modeEntries.map(([, v]) => v));
   const stats = [
     { label: "任务总数", value: data.total, icon: Activity },
-    { label: "完成 / 成功率", value: `${data.by_status.completed || 0} / ${data.success_rate ?? "—"}%`, icon: TrendingUp },
+    { label: "完成 / 成功率", value: `${data.settled_completed ?? data.by_status.completed ?? 0} / ${data.success_rate ?? "—"}%`, icon: TrendingUp },
     { label: "资产台账", value: data.assets_total, icon: Database },
     { label: "等保判定", value: data.mlps_verdicts, icon: ShieldAlert },
     { label: "Token 用量(30d)", value: data.token_usage.total_tokens ?? "—", icon: Gauge },
@@ -336,7 +341,7 @@ export function DashboardView({ onOpenSession }: { onOpenSession: (id: string) =
                   <td className="ellip">{(s.title || s.id).slice(0, 30)}</td>
                   <td className="ellip">{String(s.target || "—").slice(-30)}</td>
                   <td>{s.run_mode === "fast" ? "⚡ FAST" : "STD"}</td>
-                  <td>{s.status}</td>
+                  <td>{STATUS_LABELS[s.status] || s.status}</td>
                   <td className="mini">{String(s.created_at || "").slice(0, 16)}</td>
                 </tr>
               ))}

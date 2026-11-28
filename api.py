@@ -286,6 +286,15 @@ def _protected_upload_paths() -> set[Path]:
     return protected
 
 
+def _settled_status(mission: Any) -> str:
+    """容器释放后会话的运行态：终态阶段归位，非终态归 interrupted。"""
+    phase = getattr(mission, "phase", "")
+    phase = getattr(phase, "value", phase)
+    if phase in {"completed", "failed", "cancelled"}:
+        return str(phase)
+    return "interrupted"
+
+
 async def _recycle_resident_entry(entry) -> None:
     """TTL 到期回收一个常驻会话：关 MCP 会话、释放工作区、清引用。"""
     try:
@@ -298,6 +307,18 @@ async def _recycle_resident_entry(entry) -> None:
         await service.close_one(entry.user_id, entry.session_id)
     except Exception:  # noqa: BLE001
         logger.exception("常驻会话工作区关闭失败: %s", entry.session_id)
+    # 容器没了，运行态回到终态：idle 不是终态，不收敛的话工作区保留策略
+    # 永远不会清理它（这是 idle 投影必须成对完成的另一半）。
+    mission = getattr(entry.runner.runtime, "mission", None)
+    if mission is not None:
+        try:
+            await asyncio.to_thread(
+                session_store.update_session,
+                entry.session_id,
+                status=_settled_status(mission),
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("常驻会话终态收敛失败: %s", entry.session_id)
     logger.info(
         "常驻会话回收: %s（空闲 TTL %.0fs）",
         entry.session_id, entry.runner.idle_ttl_seconds,
@@ -932,6 +953,7 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
             turn_runner = None
     runtime_sink: dict[str, Any] = {}
     turn_completed = False
+    resident_kept = False
     try:
         mission_state = await run_mission(
             target=target, goal=goal, model_ver=model_ver,
@@ -975,15 +997,6 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
                 await release_mission_runtime(existing_runtime)
             except Exception:  # noqa: BLE001
                 logger.exception("释放被替换的常驻容器失败: %s", session_id)
-        stored = _remember_resident(session_id, ctx, runtime_sink, turn_runner)
-        if stored is None and runtime_sink.get("runtime") is not None:
-            # 入表失败（状态机拒绝等）：容器已无人持有，立即释放，别等泄漏。
-            try:
-                await _release_session_resources(
-                    session_id, ctx.user_id, runtime_sink.get("runtime"),
-                )
-            except Exception:  # noqa: BLE001
-                logger.exception("入表失败后释放常驻容器失败: %s", session_id)
         # 如果 Orchestrator 已经确定完成并取得 Flag，迟到的前端取消请求不得覆盖成功终态。
         mission_completed = bool(
             getattr(mission_state, "success", False)
@@ -1019,6 +1032,24 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
                 agent="system",
             )
             mission_end_sent = True
+        # 常驻容器：取消的回合不保留——刚被中断的 Agent/MCP 状态不可信，
+        # 下次按磁盘重建更安全；completed/failed 都保留（追问可继续）。
+        if status_val != "cancelled":
+            resident_kept = _remember_resident(
+                session_id, ctx, runtime_sink, turn_runner,
+            ) is not None
+        if not resident_kept:
+            stale = new_runtime or (
+                turn_runner.runtime if turn_runner is not None else None
+            )
+            if stale is not None:
+                # 入表失败/取消回合：容器已无人持有，立即释放，别等泄漏。
+                try:
+                    await _release_session_resources(
+                        session_id, ctx.user_id, stale,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception("释放未入表的常驻容器失败: %s", session_id)
     except asyncio.CancelledError:
         # Summary 属于任务完成后的报告阶段。即使用户在报告生成期间触发
         # 取消，也不能覆盖已经由 Orchestrator 固化的成功终态。
@@ -1151,6 +1182,15 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
         await ps.submit([
             session_update_operation(session_id, **terminal_fields),
         ], wait=True)
+        # 常驻容器仍活着：投影改 idle（任务没有在跑，但会话是热的）。
+        # 必须在上面的终态写入之后覆盖，且走绕过终结性守卫的专用函数。
+        if resident_kept:
+            try:
+                await asyncio.to_thread(
+                    session_store.mark_session_idle, session_id,
+                )
+            except Exception:  # noqa: BLE001 - 投影失败不影响收尾
+                logger.exception("会话 idle 投影失败: %s", session_id)
         # 保存到长期记忆
         try:
             await asyncio.to_thread(
@@ -4201,6 +4241,16 @@ async def get_dashboard(current_user: dict = Depends(get_current_user)):
             for row in conn.execute(
                 "SELECT status, COUNT(*) c FROM sessions GROUP BY status")
         }
+        # idle 是"任务已终态、容器还热着"的运行态。成功率与"完成"口径不能
+        # 因为它把刚跑完的任务算丢，按 success/phase 把 idle 归回原终态。
+        idle_outcomes = {
+            row["outcome"]: row["c"]
+            for row in conn.execute(
+                """SELECT CASE WHEN phase = 'cancelled' THEN 'cancelled'
+                               WHEN success = 1 THEN 'completed'
+                               ELSE 'failed' END outcome, COUNT(*) c
+                   FROM sessions WHERE status = 'idle' GROUP BY outcome""")
+        }
         by_mode = {
             row["m"]: row["c"]
             for row in conn.execute(
@@ -4239,12 +4289,19 @@ async def get_dashboard(current_user: dict = Depends(get_current_user)):
         return {
             "total": total, "by_status": by_status, "by_mode": by_mode,
             "by_mission": by_mission, "recent": recent,
+            "idle_outcomes": idle_outcomes,
             "assets_total": assets_total, "mlps_verdicts": mlps_verdicts,
         }
 
     stats = await asyncio.to_thread(_query)
-    completed = stats["by_status"].get("completed", 0)
-    failed = stats["by_status"].get("failed", 0)
+    completed = (
+        stats["by_status"].get("completed", 0)
+        + stats["idle_outcomes"].get("completed", 0)
+    )
+    failed = (
+        stats["by_status"].get("failed", 0)
+        + stats["idle_outcomes"].get("failed", 0)
+    )
     finished = completed + failed
     try:
         from core.token_usage import platform_usage_summary
@@ -4254,6 +4311,7 @@ async def get_dashboard(current_user: dict = Depends(get_current_user)):
         usage = {}
     return {
         **stats,
+        "settled_completed": completed,
         "success_rate": round(completed / finished * 100, 1) if finished else None,
         "token_usage": {
             "total_tokens": (usage or {}).get("total_tokens"),
