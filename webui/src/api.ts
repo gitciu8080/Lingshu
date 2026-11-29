@@ -563,11 +563,11 @@ export const api = {
         path?: string; command?: string; output_chars?: number;
         target?: string;
       }[];
-      candidates: {
-        id: string; url: string; host: string; port?: number | null;
-        path: string; method: string; title: string; reason: string;
-        source: string; evidence_ids: string[]; excerpt: string;
-        in_scope: boolean;
+      implemented: {
+        id: string; kind: string; target: string; host: string;
+        port?: number | null; session_id?: string; job_id?: string;
+        payload?: string; status: string; last_action: string;
+        command?: string; in_scope: boolean;
       }[];
       run_mode: string;
       status: {

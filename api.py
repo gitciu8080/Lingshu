@@ -1632,7 +1632,7 @@ class MissionStartRequest(BaseModel):
     )
     c2_approved: bool = Field(
         default=False,
-        description="创建任务时授权 C2 持久控制（仅标准模式；创建后不可在作战台补授权，需 msfrpcd 已配置）",
+        description="创建任务时授权 C2 持久控制（标准与快速模式均生效；创建后不可在作战台补授权，需 msfrpcd 已配置）",
     )
     mission_mode: str | None = Field(
         default=None,
@@ -4222,10 +4222,10 @@ async def get_session_c2(
         # 未授权时只回可用性，不暴露 msfrpcd 的作业/会话明细。
         status = {**status, "jobs": [], "sessions": []}
 
-    # 可控制目标：端点 + 证据里的 WebShell 线索；用持久化范围快照标注是否在
-    # 授权范围内（动作层仍会再校验一次，这里只帮操作员先看清）。
+    # 已实施 C2：只认 mission.c2_actions 里实际执行过的动作（listener/exec/
+    # kill_session），用 msfrpcd 实时状态标注 active/stopped；线索一概不列。
+    # 范围标注只帮操作员先看清，动作层仍会再校验一次。
     from Tools.ScopeRegistry import ScopeRegistry
-    from agent.categorize import extract_c2_candidates
 
     registry = ScopeRegistry()
     if mission.get("authorized_scope"):
@@ -4233,10 +4233,12 @@ async def get_session_c2(
     base_host = str((mission.get("target_spec") or {}).get("host") or "")
     if base_host:
         registry.add_base_target(base_host)
-    candidates = await asyncio.to_thread(extract_c2_candidates, mission)
-    for candidate in candidates:
-        host = str(candidate.get("host") or "")
-        candidate["in_scope"] = bool(host) and registry.is_target_allowed(host)
+    implemented = await asyncio.to_thread(
+        c2_channel.implemented_targets, mission, status,
+    )
+    for item in implemented:
+        host = str(item.get("host") or "")
+        item["in_scope"] = bool(host) and registry.is_target_allowed(host)
 
     # run_mode 存在 target_info（DB 投影），Mission JSON 里没有。
     session_row = await asyncio.to_thread(session_store.get_session, session_id) or {}
@@ -4256,7 +4258,7 @@ async def get_session_c2(
         "approval_decision": mission.get("c2_approval_decision") or "",
         "approval_resolved_at": mission.get("c2_approval_resolved_at") or "",
         "actions": mission.get("c2_actions") or [],
-        "candidates": candidates,
+        "implemented": implemented,
         "run_mode": str(target_info.get("run_mode") or "standard"),
         "status": status,
     }

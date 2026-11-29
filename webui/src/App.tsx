@@ -1414,7 +1414,7 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
                 <small>仅私网新主机且限 mlps/渗透任务；公网地址仍需人工审批。</small>
               </span>
             </label>
-            {mode !== "fast" && missionMode !== "incident_response" && missionMode !== "mlps" && (
+            {missionMode !== "incident_response" && missionMode !== "mlps" && (
               <label className="fast-summary-toggle">
                 <input
                   type="checkbox"
@@ -1424,7 +1424,7 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
                 <span>
                   <b>授权 C2 持久控制</b>
                   <small>
-                    仅标准模式；创建后不可在作战台补授权。需要 msfrpcd 已配置，
+                    标准/快速模式均生效；创建后不可在作战台补授权。需要 msfrpcd 已配置，
                     动作仍受授权范围约束。
                   </small>
                 </span>
@@ -1683,7 +1683,7 @@ function RerunMission({
                 <small>仅私网新主机且限 mlps/渗透任务。</small>
               </span>
             </label>
-            {mode !== "fast" && missionMode !== "incident_response" && missionMode !== "mlps" && (
+            {missionMode !== "incident_response" && missionMode !== "mlps" && (
               <label className="fast-summary-toggle">
                 <input
                   type="checkbox"
@@ -1693,7 +1693,7 @@ function RerunMission({
                 <span>
                   <b>授权 C2 持久控制</b>
                   <small>
-                    仅标准模式；创建后不可在作战台补授权。需要 msfrpcd 已配置，
+                    标准/快速模式均生效；创建后不可在作战台补授权。需要 msfrpcd 已配置，
                     动作仍受授权范围约束。
                   </small>
                 </span>

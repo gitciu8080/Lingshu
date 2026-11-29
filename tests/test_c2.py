@@ -431,3 +431,67 @@ class CreationAuthorizationTest(unittest.IsolatedAsyncioTestCase):
             api._active_sessions.pop("sess-c2-forward", None)
 
         self.assertIs(captured.get("c2_approved"), True)
+
+
+class CaptainC2ToolTest(unittest.IsolatedAsyncioTestCase):
+    """快速模式与标准模式共用 c2 工具；按任务模式注册，授权仍看创建勾选。"""
+
+    def setUp(self) -> None:
+        import tempfile
+
+        self._temp = tempfile.TemporaryDirectory()
+        self._workdir = self._temp.name
+        self._experts = {
+            name: SimpleNamespace(name=name)
+            for name in ("attack", "reverse", "triage", "recon", "analysis")
+        }
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def _build(self, mission_mode: str, *, qa_readonly: bool = False):
+        from agent.Captain import create_fast_captain_agent
+        from core.TaskState import MissionStore
+
+        mission = MissionState(
+            target="10.0.0.5", goal="快速任务", authorized=True,
+            mission_mode=mission_mode, c2_approved=True,
+        )
+        return create_fast_captain_agent(
+            model=SimpleNamespace(),
+            experts=self._experts,
+            mission=mission,
+            store=MissionStore(Path(self._temp.name) / "mission.json"),
+            event_callback=None,
+            target="10.0.0.5",
+            workdir=self._workdir,
+            timeout=5,
+            max_iters=5,
+            qa_readonly=qa_readonly,
+        )
+
+    def _tool_names(self, agent) -> set[str]:
+        import asyncio
+
+        schemas = asyncio.run(agent.toolkit.get_tool_schemas())
+        if isinstance(schemas, dict) and "tools" in schemas:
+            return {item["function"]["name"] for item in schemas["tools"]}
+        return {item["function"]["name"] for item in schemas}
+
+    def test_registered_for_offensive_modes_only(self) -> None:
+        self.assertIn("c2", self._tool_names(self._build("ctf")))
+        self.assertIn("c2", self._tool_names(self._build("authorized_pentest")))
+        self.assertIn("c2", self._tool_names(self._build("hybrid_taskbook")))
+        self.assertNotIn("c2", self._tool_names(self._build("incident_response")))
+        self.assertNotIn("c2", self._tool_names(self._build("mlps")))
+
+    def test_qa_readonly_has_no_c2(self) -> None:
+        self.assertNotIn("c2", self._tool_names(self._build("ctf", qa_readonly=True)))
+
+    async def test_status_degrades_without_msfrpcd(self) -> None:
+        agent = self._build("ctf")
+        tool = await agent.toolkit.get_tool("c2")
+        with patch.dict(os.environ, {}, clear=True):
+            result = await tool.call(action="status")
+        text = "".join(getattr(block, "text", str(block)) for block in result.content)
+        self.assertIn("[C2 不可用]", text)

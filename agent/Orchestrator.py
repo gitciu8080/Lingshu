@@ -2516,157 +2516,18 @@ def create_orchestrator_agent(
         for _tool in (contain_preview, contain_apply, contain_revert):
             tools.append(AllowedFunctionTool(_tool, is_concurrency_safe=False))
 
-    # ── C2 作战通道（M4）────────────────────────────────
-    # 只在进攻类任务模式注册；IR/等保不提供（取证只读、测评不改目标）。
-    # 工具存在 ≠ 可用：动作层还会校验 exploit 审批 + 操作员 C2 授权 + 范围。
+    # ── C2 作战通道（M4）：与快速模式共用同一个工具工厂 ──
+    # 只在进攻类任务模式注册；IR/等保不提供。工具存在 ≠ 可用：动作层还会
+    # 校验创建任务时的 C2 授权与会话目标范围。
     if mode in {"ctf", "authorized_pentest", "hybrid_taskbook"}:
-        from Tools import C2 as _c2
+        from Tools.C2Tool import create_c2_tool
 
-        def _record_c2(action: str, result: dict[str, Any]) -> None:
-            record = {
-                "action": action,
-                **{
-                    key: result.get(key) for key in (
-                        "host", "session_id", "job_id", "path",
-                        "payload", "lhost", "lport",
-                    )
-                    if result.get(key) not in (None, "")
-                },
-            }
-            if action == "exec":
-                record["command"] = str(result.get("command") or "")[:180]
-                record["output_chars"] = len(str(result.get("output") or ""))
-            mission.c2_actions.append(record)
-            if len(mission.c2_actions) > 100:
-                del mission.c2_actions[:-100]
-            mission.record(
-                "Orchestrator", "c2_action", action=action,
-                **{key: value for key, value in record.items() if key != "action"},
-            )
-            store.checkpoint(mission, f"c2_{action}")
-
-        async def c2(
-            action: str,
-            payload: str = "",
-            lhost: str = "",
-            lport: int = 0,
-            job_id: str = "",
-            session_id: str = "",
-            command: str = "",
-            fmt: str = "elf",
-            output: str = "",
-            timeout: int = 20,
-        ) -> str:
-            """C2 作战通道（Metasploit RPC）：监听器、会话命令与载荷生成。
-
-            需要操作员先在控制台授权 C2（利用审批不等于 C2 授权）；未授权时
-            所有动作都会被拒绝。会话命令与结束会话还要求会话主机在授权范围内。
-
-            Args:
-                action: status / listener / sessions / exec / stop_job / kill_session / generate
-                payload: 反向 payload（白名单：linux|windows x64|x86 的 meterpreter/shell reverse_tcp）
-                lhost: 回连地址，仅本机地址或 LINGSHU_C2_LHOST_ALLOWLIST 白名单
-                lport: 监听端口（1..65535）
-                job_id: listener 作业 id（stop_job 用）
-                session_id: 会话 id（exec / kill_session 用）
-                command: 单行命令（exec 用；拒绝多行脚本）
-                fmt: 载荷格式 elf / exe / raw / ps1 / python（generate 用）
-                output: 工作区内相对输出路径（generate 用）
-                timeout: exec 收集输出的最长秒数（默认 20）
-            """
-            act = str(action or "").strip().lower()
-            try:
-                if act == "status":
-                    status = await _c2.status()
-                    if not status.get("available"):
-                        return f"[C2 不可用] {status.get('error') or 'msfrpcd 未就绪'}"
-                    jobs = status.get("jobs") or []
-                    sessions = status.get("sessions") or []
-                    lines = [
-                        f"[C2 状态] msfrpcd {status.get('version') or '?'} 可用",
-                        f"- 监听作业：{len(jobs)}",
-                        *[f"  · {job['id']} {job['name']}" for job in jobs[:10]],
-                        f"- 活动会话：{len(sessions)}",
-                        *[
-                            f"  · {item['id']} {item['type']} @ {item['host']} "
-                            f"via {item['via']}"
-                            for item in sessions[:10]
-                        ],
-                    ]
-                    return "\n".join(lines)
-                if act == "listener":
-                    result = await _c2.start_listener(
-                        payload, lhost, lport, mission=mission,
-                    )
-                    _record_c2("listener", {
-                        **result, "target": f"{result['lhost']}:{result['lport']}",
-                    })
-                    return (
-                        f"[C2 监听器已启动] job={result['job_id']} "
-                        f"payload={result['payload']} "
-                        f"lhost={result['lhost']} lport={result['lport']}\n"
-                        "等待目标回连后，用 action=sessions 查看会话。"
-                    )
-                if act in {"sessions", "list_sessions"}:
-                    sessions = await _c2.list_sessions(mission=mission)
-                    if not sessions:
-                        return "[C2 会话] 当前没有活动会话。"
-                    return "\n".join([
-                        "[C2 会话]",
-                        *[
-                            f"- {item['id']} {item['type']} @ {item['host']} "
-                            f"via {item['via']} | {item['info']}"
-                            for item in sessions
-                        ],
-                    ])
-                if act == "exec":
-                    result = await _c2.session_exec(
-                        session_id, command,
-                        mission=mission,
-                        scope_registry=scope_registry,
-                        timeout=float(timeout),
-                    )
-                    _record_c2("exec", result)
-                    note = "\n（输出已截断，完整结果见会话工作区）" if result["truncated"] else ""
-                    return (
-                        f"[C2 会话输出] {result['host']}（session {result['session_id']}）\n"
-                        f"$ {result['command']}\n{result['output'] or '（无输出）'}{note}"
-                    )
-                if act == "stop_job":
-                    result = await _c2.stop_job(job_id, mission=mission)
-                    _record_c2("stop_job", result)
-                    return f"[C2 监听器已停止] job={result['job_id']}"
-                if act == "kill_session":
-                    result = await _c2.kill_session(
-                        session_id, mission=mission, scope_registry=scope_registry,
-                    )
-                    _record_c2("kill_session", result)
-                    return f"[C2 会话已结束] {result['session_id']} @ {result['host']}"
-                if act == "generate":
-                    if not workspace_root:
-                        return "[C2 载荷生成失败] 当前任务没有工作区，无法落盘。"
-                    result = await _c2.generate_payload(
-                        payload, lhost, lport,
-                        root=workspace_root, output=output, fmt=fmt,
-                        mission=mission,
-                    )
-                    _record_c2("generate", result)
-                    return (
-                        f"[C2 载荷已生成] {result['path']} "
-                        f"({result['size']} bytes, sha256={result['sha256'][:16]}…)\n"
-                        f"payload={result['payload']} lhost={result['lhost']} "
-                        f"lport={result['lport']} format={result['format']}"
-                    )
-                return (
-                    f"[C2 未知动作] {act or '(空)'}；可用: "
-                    "status / listener / sessions / exec / stop_job / kill_session / generate"
-                )
-            except _c2.C2Error as exc:
-                return f"[C2 拒绝] {exc}"
-            except _c2.C2Unavailable as exc:
-                return f"[C2 不可用] {exc}"
-
-        tools.append(AllowedFunctionTool(c2, is_concurrency_safe=False))
+        tools.append(create_c2_tool(
+            mission=mission,
+            store=store,
+            scope_registry=scope_registry,
+            workspace_root=workspace_root,
+        ))
 
     if nss_context:
         tools.append(AllowedFunctionTool(submit_nss_flag, is_concurrency_safe=False))

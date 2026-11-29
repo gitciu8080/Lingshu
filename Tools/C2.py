@@ -370,6 +370,126 @@ def normalize_session(session_id: Any, info: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def implemented_targets(
+    mission: dict[str, Any] | None,
+    status: dict[str, Any] | None = None,
+    *,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """汇总本任务**实际实施过**的 C2 目标（只认 c2_actions，不认启发式线索）。
+
+    - listener → ``job:<job_id>``，target=``lhost:lport``；
+    - exec / kill_session → ``session:<session_id>``（缺失时 ``host:<host>``）；
+    - stop_job / kill_session 更新对应条目的终态；
+    - generate 不形成控制目标（只在动作历史里展示）。
+
+    状态标注：有 msfrpcd 实时状态时标 active/stopped/closed/killed；
+    msfrpcd 不可用或未授权（status 被脱敏）时保持 unknown，避免把“看不到”
+    误报成“已停止”。
+    """
+    actions = list((mission or {}).get("c2_actions") or [])
+    status_available = bool((status or {}).get("available"))
+    live_jobs = {
+        str(item.get("id"))
+        for item in ((status or {}).get("jobs") or [])
+        if item.get("id") is not None
+    }
+    live_sessions = {
+        str(item.get("id"))
+        for item in ((status or {}).get("sessions") or [])
+        if item.get("id") is not None
+    }
+    items: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    def _touch(key: str) -> dict[str, Any]:
+        if key not in items:
+            items[key] = {
+                "id": key, "kind": "session", "target": "", "host": "",
+                "port": None, "session_id": "", "job_id": "", "payload": "",
+                "status": "unknown", "last_action": "", "command": "",
+            }
+            order.append(key)
+        return items[key]
+
+    for record in actions:
+        action = str(record.get("action") or "")
+        if action == "listener":
+            job_id = str(record.get("job_id") or "")
+            if not job_id:
+                continue
+            item = _touch(f"job:{job_id}")
+            lhost = str(record.get("lhost") or "")
+            lport = record.get("lport")
+            target = str(record.get("target") or "")
+            if not target and lhost and lport:
+                target = f"{lhost}:{lport}"
+            if status_available:
+                listener_status = "active" if job_id in live_jobs else "stopped"
+            else:
+                listener_status = "unknown"
+            item.update(
+                kind="listener", target=target or f"job {job_id}",
+                host=lhost, port=lport, job_id=job_id,
+                payload=str(record.get("payload") or ""),
+                status=listener_status, last_action="listener",
+            )
+        elif action in {"exec", "kill_session"}:
+            session_id = str(record.get("session_id") or "")
+            host = str(record.get("host") or "")
+            if not session_id and not host:
+                continue
+            key = f"session:{session_id}" if session_id else f"host:{host}"
+            item = _touch(key)
+            if action == "kill_session":
+                session_status = "killed"
+            elif status_available:
+                session_status = "active" if session_id in live_sessions else "closed"
+            else:
+                session_status = "unknown"
+            item.update(
+                kind="session",
+                host=host or str(item.get("host") or ""),
+                session_id=session_id,
+                status=session_status,
+                last_action=action,
+            )
+            if not item.get("target"):
+                item["target"] = item.get("host") or session_id
+            if action == "exec":
+                item["command"] = str(record.get("command") or "")[:180]
+        elif action == "stop_job":
+            job_id = str(record.get("job_id") or "")
+            if job_id and f"job:{job_id}" in items:
+                items[f"job:{job_id}"].update(
+                    status="stopped", last_action="stop_job",
+                )
+        # generate：不形成控制目标
+
+    # msfrpcd 可用但条目已不在实时列表：listener → stopped，session → closed。
+    if status_available:
+        for item in items.values():
+            if item["kind"] == "listener" and item["status"] == "active" and item["job_id"] not in live_jobs:
+                item["status"] = "stopped"
+            if (
+                item["kind"] == "session"
+                and item["status"] == "active"
+                and item["session_id"]
+                and item["session_id"] not in live_sessions
+            ):
+                item["status"] = "closed"
+
+    index = {key: position for position, key in enumerate(order)}
+    result = list(items.values())
+    result.sort(
+        key=lambda item: (
+            0 if item["status"] == "active" else 1,
+            -index.get(item["id"], 0),
+        ),
+    )
+    return result[:limit]
+
+
 async def list_sessions(
     *,
     mission: Any = None,

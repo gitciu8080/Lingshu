@@ -400,10 +400,8 @@ export function AssetsView({ sessions, activeId, onSelect }: {
       <div className="intel-layout">
       <SessionListPanel sessions={sessions} activeId={activeId} onSelect={onSelect} />
       <div className="intel-content">
-      {!activeId ? <EmptyHint text="选择一个任务查看其资产台账" /> : loading ? (
-        <EmptyHint text="加载中…" />
-      ) : !intel ? (
-        <EmptyHint text="该任务暂无情报数据（任务仍在执行或数据不可用）" />
+      {!activeId ? <EmptyHint text="选择一个任务查看其资产台账" /> : !intel ? (
+        <EmptyHint text={loading ? "加载中…" : "该任务暂无情报数据（任务仍在执行或数据不可用）"} />
       ) : (
         <>
           <div className="asset-tabs">
@@ -502,10 +500,8 @@ export function ThreatsView({ sessions, activeId, onSelect }: {
       <div className="intel-layout">
       <SessionListPanel sessions={sessions} activeId={activeId} onSelect={onSelect} />
       <div className="intel-content">
-            {!activeId ? <EmptyHint text="选择一个任务查看威胁建模" /> : loading ? (
-        <EmptyHint text="加载中…" />
-      ) : !intel ? (
-        <EmptyHint text="该任务暂无威胁数据" />
+            {!activeId ? <EmptyHint text="选择一个任务查看威胁建模" /> : !intel ? (
+        <EmptyHint text={loading ? "加载中…" : "该任务暂无威胁数据"} />
       ) : (
         <>
                     <div className="threat-chips">
@@ -672,8 +668,8 @@ export function ReportsView({ sessions, activeId, onSelect }: {
             {!reportAvailable && <span className="mini muted">该会话无收尾总结，无可下载报告</span>}
             {notice && <span className="mini">{notice}</span>}
           </div>
-      {!activeId ? <EmptyHint text="选择一个任务查看报告与证据" /> : loading ? (
-        <EmptyHint text="加载中…" />
+      {!activeId ? <EmptyHint text="选择一个任务查看报告与证据" /> : !intel ? (
+        <EmptyHint text={loading ? "加载中…" : "该任务暂无报告数据"} />
       ) : (
         <>
           {activeId && intel?.mission_mode === "incident_response" ? (
@@ -967,8 +963,8 @@ export function MappingView({ sessions, activeId, onSelect }: {
       <div className="intel-layout">
       <SessionListPanel sessions={sessions} activeId={activeId} onSelect={onSelect} />
       <div className="intel-content">
-            {!activeId ? <EmptyHint text="选择一个任务查看资产拓扑" /> : loading ? (
-        <EmptyHint text="加载中…" />
+            {!activeId ? <EmptyHint text="选择一个任务查看资产拓扑" /> : !intel ? (
+        <EmptyHint text={loading ? "加载中…" : "该任务暂无测绘数据"} />
       ) : !graph && !endpoints.length && !observers.length ? (
         <EmptyHint text="暂无测绘资产（先在控制台执行测绘/侦察，或接入外部测绘引擎）" />
       ) : (
@@ -1099,17 +1095,29 @@ export function MappingView({ sessions, activeId, onSelect }: {
 /* ── C2 作战台 ── */
 
 type C2Overview = Awaited<ReturnType<typeof api.sessionC2>>;
+type ImplementedTarget = C2Overview["implemented"][number];
 
-function buildC2Instruction(url: string): string {
+const IMPLEMENTED_STATUS_LABELS: Record<string, string> = {
+  active: "活跃", stopped: "已停止", closed: "已关闭",
+  killed: "已结束", unknown: "未知",
+};
+
+function buildC2ControlInstruction(item: ImplementedTarget): string {
+  if (item.kind === "listener") {
+    return [
+      "【操作员从 C2 作战台再次控制】",
+      `已实施的监听器：job ${item.job_id}（${item.target}，payload ${item.payload || "未知"}）。`,
+      '先用 c2(action="status") 与 c2(action="sessions") 复核当前状态；',
+      "若监听器已停止，按白名单 payload 与本机 LHOST 重新启动并说明参数；",
+      "若已有会话，按最小验证执行一条命令即可，不扩大范围。",
+    ].join("\n");
+  }
   return [
-    "【操作员从 C2 作战台发起控制】",
-    `目标：${url}`,
-    "请用 c2 工具对该持久控制点建立 C2 会话：",
-    '1) 先 c2(action="status") 确认 msfrpcd 可用；',
-    "2) 启动监听器（payload/lhost/lport 取白名单，LHOST 只能用本机地址）；",
-    "3) 通过 AntSword/WebShell 工具在目标落地反向会话；",
-    '4) 用 c2(action="sessions") 确认会话建立，并把控制链写入报告。',
-    "目标已在授权范围内；只做最小验证，不额外植入持久化、不外带数据。",
+    "【操作员从 C2 作战台再次控制】",
+    `已确认会话：${item.session_id || "（无 id）"} @ ${item.host || item.target}。`,
+    '先用 c2(action="sessions") 复核会话是否仍在线；',
+    `随后按最小验证执行 c2(action="exec", session_id="${item.session_id}", command="<一条只读命令>")；`,
+    "若会话已失效，说明原因并按白名单重建；不扩大范围、不额外植入持久化。",
   ].join("\n");
 }
 
@@ -1119,60 +1127,59 @@ export function C2View({ sessions, activeId, onSelect }: {
   const [data, setData] = useState<C2Overview | null>(null);
   const [loading, setLoading] = useState(false);
   const [tick, setTick] = useState(0);
-  const [manualUrl, setManualUrl] = useState("");
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState("");
   const activeSession = sessions.find((item) => item.id === activeId);
+  // 刷新（15s / 手动）时保留旧快照，只有“切到另一个会话”才重新进入加载态。
+  const ready = !!data && data.session_id === activeId;
+  const view = ready ? data : null;
 
   useEffect(() => {
     if (!activeId) { setData(null); return; }
     let cancelled = false;
     setLoading(true);
     api.sessionC2(activeId)
-      .then((value) => { if (!cancelled) setData(value); })
-      .catch(() => { if (!cancelled) setData(null); })
+      .then((value) => { if (!cancelled) { setData(value); setNotice(""); } })
+      .catch((err) => { if (!cancelled) setNotice(`刷新失败：${String(err)}`); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [activeId, tick]);
 
   // msfrpcd 是外部进程，作业/会话变化不走 Agent SSE；授权后每 15 秒刷新一次。
   useEffect(() => {
-    if (!activeId || !data?.approved) return;
+    if (!activeId || !view?.approved) return;
     const timer = window.setInterval(() => setTick((value) => value + 1), 15000);
     return () => window.clearInterval(timer);
-  }, [activeId, data?.approved]);
+  }, [activeId, view?.approved]);
 
-  const status = data?.status;
+  const status = view?.status;
   const jobs = status?.jobs ?? [];
   const c2sessions = status?.sessions ?? [];
-  const actions = data?.actions ?? [];
-  const candidates = data?.candidates ?? [];
-  const fastMode = (data?.run_mode || "standard") === "fast";
-  const blockedReason = !data?.approved
+  const actions = view?.actions ?? [];
+  const implemented = view?.implemented ?? [];
+  const fastMode = (view?.run_mode || "standard") === "fast";
+  const blockedReason = !view?.approved
     ? "创建任务时未授权 C2：作战台不提供补授权，需新建任务并勾选授权。"
-    : fastMode
-      ? "快速模式没有 c2 工具：C2 控制仅标准模式任务可用。"
-      : "";
+    : "";
 
-  const launchControl = async (url: string) => {
-    const target = String(url || "").trim();
-    if (!activeId || !target || sending || blockedReason) return;
+  const launchControl = async (item: ImplementedTarget) => {
+    if (!activeId || sending || blockedReason) return;
     setSending(true);
     setNotice("");
     try {
-      const result = (await api.send(activeId, buildC2Instruction(target))) as {
-        status?: string;
-      };
+      const result = (await api.send(
+        activeId, buildC2ControlInstruction(item),
+      )) as { status?: string };
       if (result.status === "turn_accepted") {
-        setNotice("已重开会话并下发 C2 控制指令（续跑一轮，动作会写入作战台历史）。");
+        setNotice("已重开会话并下发再次控制指令（续跑一轮）。");
       } else if (result.status === "steering") {
-        setNotice("任务运行中：C2 控制指令已插话，行动指挥将调整计划。");
+        setNotice("任务运行中：再次控制指令已插话，行动指挥将调整计划。");
       } else if (result.status === "sent") {
-        setNotice("C2 控制指令已入队，等待调度者处理。");
+        setNotice("再次控制指令已入队，等待调度者处理。");
       } else if (result.status === "duplicate") {
         setNotice("与上一条指令重复，已忽略。");
       } else {
-        setNotice("C2 控制指令已提交。");
+        setNotice("再次控制指令已提交。");
       }
       setTick((value) => value + 1);
     } catch (err) {
@@ -1188,8 +1195,8 @@ export function C2View({ sessions, activeId, onSelect }: {
       <div className="intel-layout">
         <SessionListPanel sessions={sessions} activeId={activeId} onSelect={onSelect} />
         <div className="intel-content">
-          {!activeId ? <EmptyHint text="选择一个任务查看 C2 状态" /> : loading ? (
-            <EmptyHint text="加载中…" />
+          {!activeId ? <EmptyHint text="选择一个任务查看 C2 状态" /> : !ready ? (
+            <EmptyHint text={loading ? "加载中…" : (notice || "暂无数据")} />
           ) : (
             <>
               <section className="dash-card dash-wide">
@@ -1197,7 +1204,7 @@ export function C2View({ sessions, activeId, onSelect }: {
                 <div className="dash-stats">
                   <article className="dash-stat">
                     <RadioTower size={16} />
-                    <b>{data?.approved ? "已授权" : "未授权"}</b>
+                    <b>{view?.approved ? "已授权" : "未授权"}</b>
                     <span>C2 通道</span>
                   </article>
                   <article className="dash-stat">
@@ -1212,67 +1219,56 @@ export function C2View({ sessions, activeId, onSelect }: {
                   </article>
                   <article className="dash-stat">
                     <Radar size={16} />
-                    <b>{candidates.length}</b>
-                    <span>可控制目标</span>
+                    <b>{implemented.length}</b>
+                    <span>已实施 C2</span>
                   </article>
                 </div>
                 <p className="mini muted">
-                  {data?.approved
+                  {view?.approved
                     ? "C2 授权已在创建任务时授予，Agent 的 c2 动作不需要再逐会话确认。"
                     : blockedReason}
-                  {data?.approval_decision ? ` ${data.approval_decision}` : ""}
-                  {data?.approval_resolved_at ? `（${data.approval_resolved_at.slice(0, 19).replace("T", " ")}）` : ""}
+                  {view?.approval_decision ? ` ${view.approval_decision}` : ""}
+                  {view?.approval_resolved_at ? `（${view.approval_resolved_at.slice(0, 19).replace("T", " ")}）` : ""}
                 </p>
                 <div className="map-toolbar">
-                  <button type="button" className="quiet-button"
+                  <button type="button" className="quiet-button" disabled={loading}
                     onClick={() => setTick((value) => value + 1)}>
-                    刷新状态
+                    {loading ? "刷新中…" : "刷新状态"}
                   </button>
                   {activeSession?.is_live ? <span className="chip">任务运行中</span> : null}
-                  {fastMode ? <span className="chip">快速模式 · C2 控制不可用</span> : null}
+                  {fastMode ? <span className="chip">快速模式 · Captain</span> : null}
                 </div>
+                {notice ? <p className="mini">{notice}</p> : null}
               </section>
 
               <section className="dash-card dash-wide">
-                <header>可控制目标（{candidates.length}）</header>
+                <header>已实施 C2（{implemented.length}）</header>
                 <p className="mini muted">
-                  从端点层与报告文本推导的 WebShell/持久控制候选；也可以手动填写 URL。
-                  点击「发起 C2 控制」会把结构化指令交给当前会话的 Agent 执行。
+                  只显示本任务实际执行过的 C2 目标（监听器 / 会话）。
+                  WebShell 线索、未执行的候选不在此显示；需要新目标请在控制台对话中让 Agent 通过 c2 工具实施。
                 </p>
-                <div className="map-toolbar">
-                  <input
-                    value={manualUrl}
-                    onChange={(e) => setManualUrl(e.target.value)}
-                    placeholder="https://10.0.0.5/shell.php"
-                    style={{ minWidth: 320, padding: "4px 8px" }}
-                  />
-                  <button type="button" className="quiet-button"
-                    disabled={!!blockedReason || sending || !manualUrl.trim()}
-                    onClick={() => void launchControl(manualUrl)}>
-                    {sending ? "下发中…" : "发起 C2 控制"}
-                  </button>
-                  {blockedReason ? <span className="chip">{blockedReason}</span> : null}
-                </div>
-                {candidates.length ? (
+                {implemented.length ? (
                   <div className="superadmin-table-wrap">
                     <table className="superadmin-table">
                       <thead>
-                        <tr><th>目标</th><th>判定依据</th><th>来源</th><th>范围</th><th>操作</th></tr>
+                        <tr><th>目标</th><th>类型</th><th>状态</th><th>最近动作</th><th>会话 / 作业</th><th>范围</th><th>操作</th></tr>
                       </thead>
                       <tbody>
-                        {candidates.map((item) => (
+                        {implemented.map((item) => (
                           <tr key={item.id}>
-                            <td className="ellip" title={item.url || item.excerpt}>
-                              {item.url || "（未提取到 URL，请手动填写）"}
+                            <td className="ellip" title={item.target}>{item.target || "—"}</td>
+                            <td>{item.kind === "listener" ? "监听器" : "会话"}</td>
+                            <td>{IMPLEMENTED_STATUS_LABELS[item.status] || item.status}</td>
+                            <td><code>{item.last_action}</code>{item.command ? ` · ${item.command}` : ""}</td>
+                            <td className="ellip">
+                              {item.session_id ? `session ${item.session_id}` : `job ${item.job_id}`}
                             </td>
-                            <td className="ellip" title={item.reason}>{item.reason}</td>
-                            <td>{item.source || "—"}</td>
-                            <td>{item.url ? (item.in_scope ? "范围内" : "范围外") : "—"}</td>
+                            <td>{item.host ? (item.in_scope ? "范围内" : "范围外") : "—"}</td>
                             <td>
                               <button type="button" className="quiet-button"
-                                disabled={!!blockedReason || sending || !item.url || !item.in_scope}
-                                onClick={() => void launchControl(item.url)}>
-                                发起 C2 控制
+                                disabled={!!blockedReason || sending || !item.host || !item.in_scope}
+                                onClick={() => void launchControl(item)}>
+                                再次控制
                               </button>
                             </td>
                           </tr>
@@ -1282,11 +1278,10 @@ export function C2View({ sessions, activeId, onSelect }: {
                   </div>
                 ) : (
                   <p className="empty-note">
-                    还没有 WebShell 候选。等侦察/攻击报告落库后这里会自动出现；
-                    也可以直接在上方手动填写 URL。
+                    本任务还没有实际实施过 C2。线索不在这里显示；请先在控制台让 Agent
+                    通过 c2 工具建立监听器/会话，动作落库后这里会出现可再次控制的目标。
                   </p>
                 )}
-                {notice ? <p className="mini">{notice}</p> : null}
               </section>
 
               <section className="dash-card dash-wide">
@@ -1295,7 +1290,7 @@ export function C2View({ sessions, activeId, onSelect }: {
                   <>
                     <p className="mini muted">
                       RPC 在线 · 版本 {status.version || "未知"}
-                      {data?.approved ? " · 每 15 秒刷新" : " · 未授权时仅展示可用性"}
+                      {view?.approved ? " · 每 15 秒刷新" : " · 未授权时仅展示可用性"}
                     </p>
                     <div className="superadmin-table-wrap">
                       <table className="superadmin-table">
@@ -1353,8 +1348,7 @@ export function C2View({ sessions, activeId, onSelect }: {
                   </div>
                 ) : (
                   <p className="empty-note">
-                    还没有 C2 动作。授权目标上点「发起 C2 控制」后，Orchestrator 调用的
-                    c2 动作会写入审计链并出现在这里。
+                    还没有 C2 动作。Agent 通过 c2 工具执行的 listener/exec 等动作会写入审计链并出现在这里。
                   </p>
                 )}
               </section>

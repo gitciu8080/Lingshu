@@ -466,6 +466,19 @@ def create_fast_captain_agent(
         ),
         *create_tool_catalog_tools("recon", categories={"recon"}),
     ]
+    # C2 与标准模式共用同一个工具工厂；授权只在创建任务时勾选（c2_approved）。
+    # 工具存在 ≠ 可用：动作层还会校验授权与会话目标范围。
+    if (mission.mission_mode or "ctf") in {
+        "ctf", "authorized_pentest", "hybrid_taskbook",
+    }:
+        from Tools.C2Tool import create_c2_tool
+
+        tools.append(create_c2_tool(
+            mission=mission,
+            store=store,
+            scope_registry=scope_registry,
+            workspace_root=artifact_root,
+        ))
     if nss_context or slab_context:
         tools.append(AllowedFunctionTool(
             fast_submit_flag,

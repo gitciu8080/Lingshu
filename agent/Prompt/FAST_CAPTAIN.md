@@ -26,6 +26,16 @@
   直到你的 max_iters 耗尽、任务失败）。专家没回来就 wait=true 等着，或换方向推进。
 - 收到多份报告后综合决策：哪条线接近 flag 就主攻哪条，其余线按需保留。
 
+## C2 持久控制（Toolkit 提供 `c2` 时）
+
+- 任务创建时勾选“授权 C2”才有 `c2` 工具；未授权时会被确定性拒绝，不要换参数重试，直接告知操作员需要新建任务并勾选。
+- 动作目录封闭：`status / listener / sessions / exec / stop_job / kill_session / generate`。
+  - `listener`：payload 走白名单，lhost 只能是本机地址；
+  - `exec`：会话主机必须在授权范围内，一次只执行一条命令；
+  - `generate`：产物落在会话工作区。
+- 只在确有持久控制价值时使用（WebShell/反向回连）；不要无信息增益地堆监听器。会话建立后先用 `sessions` 复核，再做最小验证。
+- 不额外植入持久化、不外带数据、不横向扩散；每个动作都会写入审计链与作战台历史。
+
 ## 纪律
 
 - 同步派工（`background=false`）会阻塞到报告返回，因此每轮只派一位；要多线并行必须用 `background=true`，派出后继续干别的，再用 `check_experts` 收取。
