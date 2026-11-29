@@ -934,7 +934,8 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
                            fast_summary: bool = True,
                            token_soft_budget: int = 0,
                            mission_mode: str = "",
-                           auto_scope_expand: bool = False):
+                           auto_scope_expand: bool = False,
+                           c2_approved: bool = False):
     """运行任务并处理清理逻辑。"""
     status_val = "failed"
     phase = "initializing"
@@ -985,6 +986,7 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
             token_soft_budget=token_soft_budget,
             mission_mode=mission_mode,
             auto_scope_expand=auto_scope_expand,
+            c2_approved=c2_approved,
             existing_runtime=existing_runtime,
             keep_runtime=_RESIDENT_SESSIONS,
             runtime_sink=runtime_sink,
@@ -1627,6 +1629,10 @@ class MissionStartRequest(BaseModel):
     auto_scope_expand: bool = Field(
         default=False,
         description="测绘发现的私网新主机自动加入授权范围（仅 mlps/渗透系模式生效；公网地址永不自动）",
+    )
+    c2_approved: bool = Field(
+        default=False,
+        description="创建任务时授权 C2 持久控制（仅标准模式；创建后不可在作战台补授权，需 msfrpcd 已配置）",
     )
     mission_mode: str | None = Field(
         default=None,
@@ -2926,6 +2932,7 @@ async def session_start(req: MissionStartRequest, current_user: dict = Depends(g
         fingerprint = (
             current_user["id"], authorized_target, execution_target, req.goal.strip(),
             req.provider, model_key, req.source_session_id or "",
+            bool(req.c2_approved),
         )
         now = time.monotonic()
         # 清除过期请求指纹，限制内存增长。
@@ -2975,6 +2982,7 @@ async def session_start(req: MissionStartRequest, current_user: dict = Depends(g
                 "run_mode": run_mode,
                 "mission_mode": str(req.mission_mode or "").strip(),
                 "auto_scope_expand": bool(req.auto_scope_expand),
+                "c2_approved": bool(req.c2_approved),
                 "fast_summary": bool(req.fast_summary),
                 "token_soft_budget": int(req.token_soft_budget or 0),
             }),
@@ -3017,9 +3025,10 @@ async def session_start(req: MissionStartRequest, current_user: dict = Depends(g
                          qwen_tool_call_mode=req.qwen_tool_call_mode,
                          authorized_target=(authorized_target if attachment_target else None),
                          run_mode=run_mode,
-                         mission_mode=str(req.mission_mode or "").strip(),
-                         auto_scope_expand=bool(req.auto_scope_expand),
-                         fast_summary=bool(req.fast_summary),
+                     mission_mode=str(req.mission_mode or "").strip(),
+                     auto_scope_expand=bool(req.auto_scope_expand),
+                     c2_approved=bool(req.c2_approved),
+                     fast_summary=bool(req.fast_summary),
                          token_soft_budget=int(req.token_soft_budget or 0))
     )
     ctx.task = task
@@ -4187,72 +4196,6 @@ async def grant_containment_consent(
     return {"session_id": session_id, "containment_approved": bool(grant)}
 
 
-@app.post("/api/session/{session_id}/c2-consent")
-async def grant_c2_consent(
-    session_id: str,
-    grant: bool = True,
-    current_user: dict = Depends(get_current_user),
-):
-    """操作员授权/撤销 C2（红队通道）。
-
-    C2 权限比单次利用更大（监听器、会话命令、载荷生成），所以在
-    exploitation_approved 之外再要一次显式同意。Agent 没有任何工具能写
-    ``c2_approved``；进程内登记让运行中的任务立即生效，同时写回 Mission JSON。
-    """
-    from Tools import C2 as c2_channel
-
-    await _verify_session_owner(session_id, current_user["id"])
-    session_file = _sessions_dir / f"{session_id}.json"
-    if not session_file.is_file():
-        raise HTTPException(status_code=404, detail="任务状态文件不存在")
-
-    def _apply() -> bool:
-        store = MissionStore(session_file)
-        mission = store.load()
-        if mission is None:
-            return False
-        mission.c2_approved = bool(grant)
-        mission.c2_approval_decision = (
-            "操作员授权 C2 作战" if grant else "操作员撤销 C2 授权"
-        )
-        mission.c2_approval_resolved_at = datetime.now().astimezone().isoformat()
-        mission.record(
-            "operator",
-            "c2_consent_granted" if grant else "c2_consent_revoked",
-            approved_by=int(current_user["id"]),
-        )
-        store.save(mission)
-        return True
-
-    if not await asyncio.to_thread(_apply):
-        raise HTTPException(status_code=404, detail="任务状态不可读")
-    if grant:
-        c2_channel.grant_consent(session_id)
-    else:
-        c2_channel.revoke_consent(session_id)
-    # 运行中的任务持有内存里的 MissionState：只写 JSON 会在 Agent 下一次
-    # store.save 时被旧实例覆盖。常驻容器在表里时直接把授权同步进权威实例。
-    resident = _resident.get(session_id)
-    live_mission = getattr(
-        getattr(getattr(resident, "runner", None), "runtime", None), "mission", None,
-    )
-    if live_mission is not None:
-        live_mission.c2_approved = bool(grant)
-        live_mission.c2_approval_decision = (
-            "操作员授权 C2 作战" if grant else "操作员撤销 C2 授权"
-        )
-        live_mission.c2_approval_resolved_at = (
-            datetime.now().astimezone().isoformat()
-        )
-        try:
-            await asyncio.to_thread(
-                resident.runner.runtime.store.save, live_mission,
-            )
-        except Exception:  # noqa: BLE001 - 同步失败不阻断授权响应
-            logger.exception("C2 授权同步到常驻任务失败: %s", session_id)
-    return {"session_id": session_id, "c2_approved": bool(grant)}
-
-
 @app.get("/api/session/{session_id}/c2")
 async def get_session_c2(
     session_id: str,
@@ -4273,13 +4216,48 @@ async def get_session_c2(
             return {}
 
     mission = await asyncio.to_thread(_load)
+    approved = bool(mission.get("c2_approved"))
     status = await c2_channel.status()
+    if not approved:
+        # 未授权时只回可用性，不暴露 msfrpcd 的作业/会话明细。
+        status = {**status, "jobs": [], "sessions": []}
+
+    # 可控制目标：端点 + 证据里的 WebShell 线索；用持久化范围快照标注是否在
+    # 授权范围内（动作层仍会再校验一次，这里只帮操作员先看清）。
+    from Tools.ScopeRegistry import ScopeRegistry
+    from agent.categorize import extract_c2_candidates
+
+    registry = ScopeRegistry()
+    if mission.get("authorized_scope"):
+        registry.restore(mission.get("authorized_scope") or {})
+    base_host = str((mission.get("target_spec") or {}).get("host") or "")
+    if base_host:
+        registry.add_base_target(base_host)
+    candidates = await asyncio.to_thread(extract_c2_candidates, mission)
+    for candidate in candidates:
+        host = str(candidate.get("host") or "")
+        candidate["in_scope"] = bool(host) and registry.is_target_allowed(host)
+
+    # run_mode 存在 target_info（DB 投影），Mission JSON 里没有。
+    session_row = await asyncio.to_thread(session_store.get_session, session_id) or {}
+    target_info: dict[str, Any] = {}
+    raw_info = session_row.get("target_info")
+    if raw_info:
+        try:
+            parsed = json.loads(raw_info) if isinstance(raw_info, str) else raw_info
+            if isinstance(parsed, dict):
+                target_info = parsed
+        except (TypeError, ValueError, json.JSONDecodeError):
+            target_info = {}
+
     return {
         "session_id": session_id,
-        "approved": bool(mission.get("c2_approved")),
+        "approved": approved,
         "approval_decision": mission.get("c2_approval_decision") or "",
         "approval_resolved_at": mission.get("c2_approval_resolved_at") or "",
         "actions": mission.get("c2_actions") or [],
+        "candidates": candidates,
+        "run_mode": str(target_info.get("run_mode") or "standard"),
         "status": status,
     }
 

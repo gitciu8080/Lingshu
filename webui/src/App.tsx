@@ -44,7 +44,7 @@ import { toast } from "sonner";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { accountStream, api, auth, Event, ManagedProvider, ModelApiConfig, ModelApiConfigInput, ModelProviderOption, PlatformUsageSummary, ProviderCatalogEntry, PythonEnvironmentStatus, Session, stream, SystemUser, ToolStatus } from "./api";
-import { DashboardView, AssetsView, ThreatsView, MappingView, C2View, ReportsView, NavRail, type IntelView } from "./IntelViews";
+import { DashboardView, AssetsView, ThreatsView, MappingView, C2View, ReportsView, NavRail, sessionLightClass, type IntelView } from "./IntelViews";
 import { ProviderWizardDialog } from "./ProviderWizard";
 import UserSettingsPage, { AgentSettingsView, UsageDayPicker, UsageGroupTable, UsageStatCards } from "./UserSettings";
 import OnboardingWizard, { onboardingResumeStep } from "./OnboardingWizard";
@@ -1218,6 +1218,7 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
   const [fastSummary, setFastSummary] = useState(false);
   const [missionMode, setMissionMode] = useState("auto");
   const [autoScopeExpand, setAutoScopeExpand] = useState(false);
+  const [c2Approved, setC2Approved] = useState(false);
   // 单任务模式（默认跟随全局，对话框内可改）
   const [mode, setMode] = useState<RunMode>("standard");
   useEffect(() => { if (open) setMode(runMode); }, [open, runMode]);
@@ -1266,6 +1267,7 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
         ...(mode === "fast" ? { mode: "fast", fast_summary: fastSummary } : {}),
         ...(missionMode !== "auto" ? { mission_mode: missionMode } : {}),
         ...(autoScopeExpand ? { auto_scope_expand: true } : {}),
+        ...(c2Approved ? { c2_approved: true } : {}),
         ...(provider === "qwen" || provider.startsWith("qwen::")
           ? { qwen_tool_call_mode: qwenToolMode } : {}),
       });
@@ -1412,6 +1414,22 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
                 <small>仅私网新主机且限 mlps/渗透任务；公网地址仍需人工审批。</small>
               </span>
             </label>
+            {mode !== "fast" && missionMode !== "incident_response" && missionMode !== "mlps" && (
+              <label className="fast-summary-toggle">
+                <input
+                  type="checkbox"
+                  checked={c2Approved}
+                  onChange={(e) => setC2Approved(e.target.checked)}
+                />
+                <span>
+                  <b>授权 C2 持久控制</b>
+                  <small>
+                    仅标准模式；创建后不可在作战台补授权。需要 msfrpcd 已配置，
+                    动作仍受授权范围约束。
+                  </small>
+                </span>
+              </label>
+            )}
             </div>
             </fieldset>
             <div className="modal-actions">
@@ -1449,6 +1467,7 @@ function RerunMission({
     [qwenToolMode, setQwenToolMode] = useState("simple"),
     [fastSummary, setFastSummary] = useState(false),
     [autoScopeExpand, setAutoScopeExpand] = useState(false),
+    [c2Approved, setC2Approved] = useState(false),
     [missionMode, setMissionMode] = useState("auto"),
     [withContext, setWithContext] = useState(true),
     [submitting, setSubmitting] = useState(false),
@@ -1463,6 +1482,8 @@ function RerunMission({
     setProvider(String(source.provider || "deepseek"));
     setModel(String(source.model || ""));
     setWithContext(true);
+    // C2 授权跟随来源会话（创建时快照）；重跑时可再确认。
+    setC2Approved(targetInfoOf(source).c2_approved === true);
     // 默认沿用全局模式；来源会话自身是快速模式时跟随它
     setMode(
       targetInfoOf(source).run_mode === "fast"
@@ -1525,6 +1546,7 @@ function RerunMission({
         ...(mode === "fast" ? { mode: "fast", fast_summary: fastSummary } : {}),
         ...(missionMode !== "auto" ? { mission_mode: missionMode } : {}),
         ...(autoScopeExpand ? { auto_scope_expand: true } : {}),
+        ...(c2Approved ? { c2_approved: true } : {}),
         ...(provider === "qwen" || provider.startsWith("qwen::")
           ? { qwen_tool_call_mode: qwenToolMode } : {}),
         ...(withContext ? { source_session_id: source.id } : {}),
@@ -1661,6 +1683,22 @@ function RerunMission({
                 <small>仅私网新主机且限 mlps/渗透任务。</small>
               </span>
             </label>
+            {mode !== "fast" && missionMode !== "incident_response" && missionMode !== "mlps" && (
+              <label className="fast-summary-toggle">
+                <input
+                  type="checkbox"
+                  checked={c2Approved}
+                  onChange={(event) => setC2Approved(event.target.checked)}
+                />
+                <span>
+                  <b>授权 C2 持久控制</b>
+                  <small>
+                    仅标准模式；创建后不可在作战台补授权。需要 msfrpcd 已配置，
+                    动作仍受授权范围约束。
+                  </small>
+                </span>
+              </label>
+            )}
             <label className="rerun-context">
               <input
                 type="checkbox"
@@ -2707,8 +2745,8 @@ function SuperAdminPage() {
           <section className="superadmin-database"><header><div><h2>EMBEDDING_ENDPOINTS</h2><em>知识库向量模型；未配置时回退服务器 .env</em></div><div className="superadmin-toolbar"><label><Search size={14} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="搜索名称 / 类型 / 地址…" /></label><button className="danger-button compact add-model" onClick={() => setEditor({ kind: "embedding", config: null })}><Plus size={14} /> 添加配置</button></div></header><div className="superadmin-table-wrap"><table className="superadmin-table model-config-table"><thead><tr><th>状态</th><th>配置 / PROVIDER</th><th>API 地址</th><th>模型</th><th>API Key</th><th>更新时间</th><th>操作</th></tr></thead><tbody>{visibleEmbeddings.map((item) => <tr key={item.id}><td><span className={item.enabled ? "endpoint-state enabled" : "endpoint-state"}><i />{item.enabled ? "启用" : "停用"}</span></td><td><div className="superadmin-user"><span>E</span><div><b>{item.name}</b><small>{item.provider} · {item.api_style}</small></div></div></td><td><code className="endpoint-url">{item.base_url}</code></td><td><small className="model-stack">{item.model_name}<br />DIM {item.dimensions}</small></td><td>{item.api_key_status === "invalid" ? <code className="key-invalid" title="加密密钥已丢失或轮换，请修改该配置并重新填写 API Key">密钥失效</code> : <code>{item.api_key_masked}</code>}</td><td>{item.updated_at || "--"}</td><td className="user-actions"><button className="quiet-button" onClick={() => setEditor({ kind: "embedding", config: item })}>修改</button><button className="danger-button compact" onClick={() => void removeConfig(item)}><Trash2 size={13} /> 删除</button></td></tr>)}</tbody></table>{!loading && !visibleEmbeddings.length && <p className="empty-note">尚无嵌入模型配置，请点击“添加配置”</p>}</div><footer><span>SECRETS: ENCRYPTED AT REST</span><span>DISPLAYING {visibleEmbeddings.length} / {configs.length}</span></footer></section></>
         : <>{platformUsage ? <>
           <UsageStatCards calls={platformUsage.calls} inputTokens={platformUsage.input_tokens} outputTokens={platformUsage.output_tokens} totalTokens={platformUsage.input_tokens + platformUsage.output_tokens} />
-          <div style={{ display: "flex", justifyContent: "flex-end", margin: "-12px 0 14px" }}><UsageDayPicker days={usageDays} onChange={setUsageDays} /></div>
-          <div style={{ display: "grid", gap: 16 }}>
+          <div className="usage-day-row tight"><UsageDayPicker days={usageDays} onChange={setUsageDays} /></div>
+          <div className="usage-groups">
             <UsageGroupTable title="BY_USER" note="按用户分解的消耗；无用户归属的记录（CLI 本地任务）计入「本地 CLI」" rows={platformUsage.by_user} keyHeader="用户" totalTokens={platformUsage.input_tokens + platformUsage.output_tokens} />
             <UsageGroupTable title="BY_PROVIDER" note="按供应商配置分解的消耗" rows={platformUsage.by_provider} keyHeader="供应商配置" totalTokens={platformUsage.input_tokens + platformUsage.output_tokens} />
             <UsageGroupTable title="BY_MODEL" note="按模型名分解的消耗" rows={platformUsage.by_model} keyHeader="模型" totalTokens={platformUsage.input_tokens + platformUsage.output_tokens} />
@@ -2738,17 +2776,7 @@ const SessionRow = memo(function SessionRow({
       onClick={() => onSelect(session.id)}
       className={`session-row ${selected ? "selected" : ""}`}
     >
-      <i
-        className={
-          session.is_live
-            ? "live"
-            : session.success === true
-              ? "success"
-              : session.success === false
-                ? "fail"
-                : ""
-        }
-      />
+      <i className={sessionLightClass(session)} />
       <div>
         <b>{session.title || session.target || session.id.slice(0, 8)}</b>
         <small>

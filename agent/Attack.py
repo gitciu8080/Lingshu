@@ -20,6 +20,7 @@ from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.tool import ToolGroup
 
 from Tools.CVE_Search import cve_search
+from agent.categorize import webshell_terms_present
 from Tools.OCR import create_tesseract_ocr_tool
 from Tools.SageMath import execute_sagemath        
 from Tools.ScopeRegistry import ScopeRegistry
@@ -121,18 +122,9 @@ _ATTACK_CATALOG_CATEGORIES: dict[str, set[str]] = {
 
 def select_antsword_tools(context: str) -> tuple[str, ...]:
     """有 WebShell 证据时挂载完整 AntSword MCP 工具集。"""
-    lowered = context.lower()
-    # Recon/计划经常包含“未发现 WebShell”这类否定结论；先剔除否定片段，
-    # 避免仅因出现关键词就初始化整个外部 MCP。
-    lowered = re.sub(
-        r"(?:未发现|未检测到|没有|不存在|缺少|无|no|not found)"
-        r"[^\n。；;]{0,24}(?:web\s*shell|webshell|antsword|蚁剑|shell_id)",
-        "",
-        lowered,
-    )
-    if not any(term in lowered for term in (
-        "webshell", "web shell", "antsword", "蚁剑", "shell_id", "shell 密码",
-    )):
+    # 判定与 C2 候选提取共用（agent.categorize.webshell_terms_present）：
+    # 统一处理“未发现 WebShell”这类否定片段，避免两处关键词漂移。
+    if not webshell_terms_present(context):
         return ()
     # 不能按当前文本中的“命令/文件/数据库”等关键词裁剪 schema：WebShell
     # 会话通常先 shell_list，后续才知道需要文件或数据库能力。裁剪会造成

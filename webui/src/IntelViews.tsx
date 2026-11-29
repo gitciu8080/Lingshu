@@ -2,13 +2,24 @@
    数据源：/api/dashboard 与 /api/session/{id}/intel；图表全部内联 SVG。 */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, ChevronLeft, ChevronRight, Crosshair, Database, FileText, Gauge, LayoutDashboard, LogOut, Menu, Moon, Network, Radar, RadioTower, Search, Settings, ShieldAlert, Sparkles, Sun, Target, TrendingUp, UserCog, Wrench } from "lucide-react";
-import { api, auth, Session, stream } from "./api";
+import { api, Session, stream } from "./api";
 import lightLogo from "./logo2.png";
 import darkLogo from "./logored.png";
 
 export type IntelView =
   | "console" | "dashboard" | "assets" | "threats" | "mapping" | "c2"
   | "reports" | "agent_settings" | "settings" | "tooling" | "knowledge";
+
+/* 会话状态灯判定：与控制台 SessionRow 同一口径（运行中 > 成败 > 中性），
+   两侧共用 .session-row>i.live/.success/.fail 样式。 */
+export function sessionLightClass(
+  s: Pick<Session, "is_live" | "success">,
+): string {
+  if (s.is_live) return "live";
+  if (s.success === true) return "success";
+  if (s.success === false) return "fail";
+  return "";
+}
 
 /* ── 导航栏 ── */
 
@@ -115,9 +126,7 @@ function SessionListPanel({ sessions, activeId, onSelect }: {
           <button key={s.id}
             className={`session-row ${s.id === activeId ? "selected" : ""}`}
             onClick={() => onSelect(s.id)}>
-            <i className={s.status === "completed" ? "success"
-              : s.status === "failed" ? "fail"
-              : s.status === "running" || s.status === "active" ? "live" : ""} />
+            <i className={sessionLightClass(s)} />
             <div>
               <b>{(s.title || s.id).slice(0, 30)}</b>
               <small>{String(s.target || "—").slice(-26)}</small>
@@ -578,27 +587,50 @@ export function ReportsView({ sessions, activeId, onSelect }: {
   const containmentApproved = consent ?? intel?.containment_approved ?? false;
   const containmentActions = intel?.containment_actions ?? [];
   useEffect(() => { setConsent(null); }, [activeId]);
-  const [summary, setSummary] = useState("");
+  const [pdfUrl, setPdfUrl] = useState("");
   const [artifacts, setArtifacts] = useState<
     { path: string; size: number; modified_at: string }[]
   >([]);
   const [reportAvailable, setReportAvailable] = useState(false);
+  const [markdownAvailable, setMarkdownAvailable] = useState(false);
   const [notice, setNotice] = useState("");
 
   useEffect(() => {
-    setSummary(""); setArtifacts([]); setReportAvailable(false); setNotice("");
+    setPdfUrl(""); setArtifacts([]); setReportAvailable(false);
+    setMarkdownAvailable(false); setNotice("");
     if (!activeId) return;
-    api.reportMarkdown(activeId)
-      .then((text) => setSummary(typeof text === "string" ? text : ""))
-      .catch(() => setSummary(""));
+    let cancelled = false;
+    let objectUrl = "";
+    // PDF 预览走 Blob URL：iframe 的 src 无法携带 JWT 请求头，先用带鉴权的
+    // api.report 拉回 Blob 再生成 objectURL 交给内嵌查看器；先看 report_available
+    // 再拉，避免必败请求。拉取失败保持空态提示，不影响下载按钮可用性。
+    api.session(activeId)
+      .then((d) => {
+        if (cancelled) return;
+        setReportAvailable(!!d.report_available);
+        setMarkdownAvailable(!!d.markdown_available);
+        if (!d.report_available) return;
+        api.report(activeId)
+          .then((blob) => {
+            if (cancelled) return;
+            objectUrl = URL.createObjectURL(blob);
+            setPdfUrl(objectUrl);
+          })
+          .catch(() => undefined);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setReportAvailable(false);
+          setMarkdownAvailable(false);
+        }
+      });
     api.artifacts(activeId)
-      .then((r) => setArtifacts(r.artifacts || []))
-      .catch(() => setArtifacts([]));
-    fetch(`/api/session/${encodeURIComponent(activeId)}`,
-      { headers: { Authorization: `Bearer ${auth.get()}` } })
-      .then((r) => r.json())
-      .then((d) => setReportAvailable(!!d.report_available))
-      .catch(() => setReportAvailable(false));
+      .then((r) => { if (!cancelled) setArtifacts(r.artifacts || []); })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
   }, [activeId]);
 
   const download = async (kind: "pdf" | "markdown" | "jsonl") => {
@@ -634,7 +666,8 @@ export function ReportsView({ sessions, activeId, onSelect }: {
                 <div className="report-actions">
             <button className="danger-button" disabled={!reportAvailable}
               onClick={() => download("pdf")}>下载 PDF 报告</button>
-            <button className="quiet-button" onClick={() => download("markdown")}>下载 Markdown</button>
+            <button className="quiet-button" disabled={!markdownAvailable}
+              onClick={() => download("markdown")}>下载 Markdown</button>
             <button className="quiet-button" onClick={() => download("jsonl")}>下载会话 JSONL</button>
             {!reportAvailable && <span className="mini muted">该会话无收尾总结，无可下载报告</span>}
             {notice && <span className="mini">{notice}</span>}
@@ -734,14 +767,16 @@ export function ReportsView({ sessions, activeId, onSelect }: {
           ) : null}
           <div className="reports-grid">
             <section className="report-card">
-              <header>测评报告正文 {summary ? "" : "（暂无，任务收尾后生成）"}</header>
-              <div className="report-body">
-                {summary
-                  ? summary.split("\n").map((line, index) => (
-                      <p key={index} className={line.startsWith("#") ? "report-h" : ""}>{line}</p>
-                    ))
-                  : <p className="mini muted">任务收尾后 Summary 智能体生成报告，此处可在线查看与下载。</p>}
-              </div>
+              <header>测评报告预览 {pdfUrl ? "" : "（暂无，任务收尾后生成）"}</header>
+              {pdfUrl ? (
+                <iframe
+                  className="report-pdf"
+                  src={pdfUrl}
+                  title="测评报告 PDF 预览"
+                />
+              ) : (
+                <p className="mini muted report-empty">任务收尾后 Summary 智能体生成报告，此处可在线预览与下载。</p>
+              )}
             </section>
             <section className="report-card">
               <header>证据记录 <span>{records.length}</span></header>
@@ -976,10 +1011,10 @@ export function MappingView({ sessions, activeId, onSelect }: {
               <header>端点（{visibleEndpoints.length}/{endpoints.length}）</header>
               <div className="map-toolbar">
                 <input
+                  className="map-search"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="搜索路径 / 标题 / 主机…"
-                  style={{ minWidth: 220, padding: "4px 8px" }}
                 />
                 <button type="button" className="quiet-button"
                   onClick={() => setTick((value) => value + 1)}>
@@ -988,14 +1023,14 @@ export function MappingView({ sessions, activeId, onSelect }: {
                 {activeSession?.is_live ? <span className="chip">运行中 · 实时更新</span> : null}
               </div>
               <div className="map-toolbar">
-                <button type="button" className="chip"
-                  style={{ borderColor: hostFilter ? undefined : "var(--accent)" }}
+                <button type="button"
+                  className={`chip ${hostFilter ? "" : "selected"}`}
                   onClick={() => setHostFilter("")}>
                   全部（{endpoints.length}）
                 </button>
                 {hostOptions.slice(0, 12).map(([host, count]) => (
-                  <button key={host} type="button" className="chip"
-                    style={{ borderColor: hostFilter === host ? "var(--accent)" : undefined }}
+                  <button key={host} type="button"
+                    className={`chip ${hostFilter === host ? "selected" : ""}`}
                     onClick={() => setHostFilter(hostFilter === host ? "" : host)}>
                     {host}（{count}）
                   </button>
@@ -1065,14 +1100,28 @@ export function MappingView({ sessions, activeId, onSelect }: {
 
 type C2Overview = Awaited<ReturnType<typeof api.sessionC2>>;
 
+function buildC2Instruction(url: string): string {
+  return [
+    "【操作员从 C2 作战台发起控制】",
+    `目标：${url}`,
+    "请用 c2 工具对该持久控制点建立 C2 会话：",
+    '1) 先 c2(action="status") 确认 msfrpcd 可用；',
+    "2) 启动监听器（payload/lhost/lport 取白名单，LHOST 只能用本机地址）；",
+    "3) 通过 AntSword/WebShell 工具在目标落地反向会话；",
+    '4) 用 c2(action="sessions") 确认会话建立，并把控制链写入报告。',
+    "目标已在授权范围内；只做最小验证，不额外植入持久化、不外带数据。",
+  ].join("\n");
+}
+
 export function C2View({ sessions, activeId, onSelect }: {
   sessions: Session[]; activeId: string; onSelect: (id: string) => void;
 }) {
   const [data, setData] = useState<C2Overview | null>(null);
   const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
   const [tick, setTick] = useState(0);
+  const [manualUrl, setManualUrl] = useState("");
+  const [sending, setSending] = useState(false);
+  const [notice, setNotice] = useState("");
   const activeSession = sessions.find((item) => item.id === activeId);
 
   useEffect(() => {
@@ -1093,25 +1142,45 @@ export function C2View({ sessions, activeId, onSelect }: {
     return () => window.clearInterval(timer);
   }, [activeId, data?.approved]);
 
-  const toggleConsent = async (grant: boolean) => {
-    if (!activeId || busy) return;
-    setBusy(true);
-    setNotice("");
-    try {
-      await api.c2Consent(activeId, grant);
-      setTick((value) => value + 1);
-      setNotice(grant ? "已授权 C2：Agent 现在可以启动监听器与会话操作。" : "已撤销 C2 授权。");
-    } catch (err) {
-      setNotice(String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const status = data?.status;
   const jobs = status?.jobs ?? [];
   const c2sessions = status?.sessions ?? [];
   const actions = data?.actions ?? [];
+  const candidates = data?.candidates ?? [];
+  const fastMode = (data?.run_mode || "standard") === "fast";
+  const blockedReason = !data?.approved
+    ? "创建任务时未授权 C2：作战台不提供补授权，需新建任务并勾选授权。"
+    : fastMode
+      ? "快速模式没有 c2 工具：C2 控制仅标准模式任务可用。"
+      : "";
+
+  const launchControl = async (url: string) => {
+    const target = String(url || "").trim();
+    if (!activeId || !target || sending || blockedReason) return;
+    setSending(true);
+    setNotice("");
+    try {
+      const result = (await api.send(activeId, buildC2Instruction(target))) as {
+        status?: string;
+      };
+      if (result.status === "turn_accepted") {
+        setNotice("已重开会话并下发 C2 控制指令（续跑一轮，动作会写入作战台历史）。");
+      } else if (result.status === "steering") {
+        setNotice("任务运行中：C2 控制指令已插话，行动指挥将调整计划。");
+      } else if (result.status === "sent") {
+        setNotice("C2 控制指令已入队，等待调度者处理。");
+      } else if (result.status === "duplicate") {
+        setNotice("与上一条指令重复，已忽略。");
+      } else {
+        setNotice("C2 控制指令已提交。");
+      }
+      setTick((value) => value + 1);
+    } catch (err) {
+      setNotice(`下发失败：${String(err)}`);
+    } finally {
+      setSending(false);
+    }
+  };
 
   return (
     <>
@@ -1124,7 +1193,7 @@ export function C2View({ sessions, activeId, onSelect }: {
           ) : (
             <>
               <section className="dash-card dash-wide">
-                <header>操作员授权</header>
+                <header>授权状态（创建任务时授予）</header>
                 <div className="dash-stats">
                   <article className="dash-stat">
                     <RadioTower size={16} />
@@ -1141,28 +1210,82 @@ export function C2View({ sessions, activeId, onSelect }: {
                     <b>{c2sessions.length}</b>
                     <span>活动会话</span>
                   </article>
+                  <article className="dash-stat">
+                    <Radar size={16} />
+                    <b>{candidates.length}</b>
+                    <span>可控制目标</span>
+                  </article>
                 </div>
                 <p className="mini muted">
-                  C2 需要两层授权：任务已通过利用审批，并且操作员在这里显式授权。
-                  Agent 无法自行授权；未授权时它的 C2 动作会被确定性拒绝。
-                  {data?.approval_decision ? ` 最近决定：${data.approval_decision}` : ""}
+                  {data?.approved
+                    ? "C2 授权已在创建任务时授予，Agent 的 c2 动作不需要再逐会话确认。"
+                    : blockedReason}
+                  {data?.approval_decision ? ` ${data.approval_decision}` : ""}
                   {data?.approval_resolved_at ? `（${data.approval_resolved_at.slice(0, 19).replace("T", " ")}）` : ""}
                 </p>
                 <div className="map-toolbar">
-                  <button type="button" className="quiet-button" disabled={busy}
-                    onClick={() => void toggleConsent(true)}>
-                    {data?.approved ? "重新确认授权" : "授权 C2"}
-                  </button>
-                  <button type="button" className="quiet-button" disabled={busy || !data?.approved}
-                    onClick={() => void toggleConsent(false)}>
-                    撤销授权
-                  </button>
                   <button type="button" className="quiet-button"
                     onClick={() => setTick((value) => value + 1)}>
                     刷新状态
                   </button>
                   {activeSession?.is_live ? <span className="chip">任务运行中</span> : null}
+                  {fastMode ? <span className="chip">快速模式 · C2 控制不可用</span> : null}
                 </div>
+              </section>
+
+              <section className="dash-card dash-wide">
+                <header>可控制目标（{candidates.length}）</header>
+                <p className="mini muted">
+                  从端点层与报告文本推导的 WebShell/持久控制候选；也可以手动填写 URL。
+                  点击「发起 C2 控制」会把结构化指令交给当前会话的 Agent 执行。
+                </p>
+                <div className="map-toolbar">
+                  <input
+                    value={manualUrl}
+                    onChange={(e) => setManualUrl(e.target.value)}
+                    placeholder="https://10.0.0.5/shell.php"
+                    style={{ minWidth: 320, padding: "4px 8px" }}
+                  />
+                  <button type="button" className="quiet-button"
+                    disabled={!!blockedReason || sending || !manualUrl.trim()}
+                    onClick={() => void launchControl(manualUrl)}>
+                    {sending ? "下发中…" : "发起 C2 控制"}
+                  </button>
+                  {blockedReason ? <span className="chip">{blockedReason}</span> : null}
+                </div>
+                {candidates.length ? (
+                  <div className="superadmin-table-wrap">
+                    <table className="superadmin-table">
+                      <thead>
+                        <tr><th>目标</th><th>判定依据</th><th>来源</th><th>范围</th><th>操作</th></tr>
+                      </thead>
+                      <tbody>
+                        {candidates.map((item) => (
+                          <tr key={item.id}>
+                            <td className="ellip" title={item.url || item.excerpt}>
+                              {item.url || "（未提取到 URL，请手动填写）"}
+                            </td>
+                            <td className="ellip" title={item.reason}>{item.reason}</td>
+                            <td>{item.source || "—"}</td>
+                            <td>{item.url ? (item.in_scope ? "范围内" : "范围外") : "—"}</td>
+                            <td>
+                              <button type="button" className="quiet-button"
+                                disabled={!!blockedReason || sending || !item.url || !item.in_scope}
+                                onClick={() => void launchControl(item.url)}>
+                                发起 C2 控制
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="empty-note">
+                    还没有 WebShell 候选。等侦察/攻击报告落库后这里会自动出现；
+                    也可以直接在上方手动填写 URL。
+                  </p>
+                )}
                 {notice ? <p className="mini">{notice}</p> : null}
               </section>
 
@@ -1172,7 +1295,7 @@ export function C2View({ sessions, activeId, onSelect }: {
                   <>
                     <p className="mini muted">
                       RPC 在线 · 版本 {status.version || "未知"}
-                      {data?.approved ? " · 每 15 秒刷新" : " · 授权后展示会话"}
+                      {data?.approved ? " · 每 15 秒刷新" : " · 未授权时仅展示可用性"}
                     </p>
                     <div className="superadmin-table-wrap">
                       <table className="superadmin-table">
@@ -1203,8 +1326,7 @@ export function C2View({ sessions, activeId, onSelect }: {
                   <p className="mini muted">
                     {status?.error || "msfrpcd 未就绪"}。启动方式：
                     <code>msfrpcd -S -n -f -U msf -P &lt;password&gt;</code>，
-                    并配置 <code>LINGSHU_MSF_RPC_PASSWORD</code> 与
-                    <code> LINGSHU_MSF_RPC_URL</code>（默认 https://127.0.0.1:55553/api/）。
+                    并在「用户与系统设置 → C2 通道」配置连接（或环境变量）。
                   </p>
                 )}
               </section>
@@ -1231,8 +1353,8 @@ export function C2View({ sessions, activeId, onSelect }: {
                   </div>
                 ) : (
                   <p className="empty-note">
-                    还没有 C2 动作。授权后可在控制台让 Orchestrator 使用 c2 工具；
-                    每个动作都会写入审计链并出现在这里。
+                    还没有 C2 动作。授权目标上点「发起 C2 控制」后，Orchestrator 调用的
+                    c2 动作会写入审计链并出现在这里。
                   </p>
                 )}
               </section>

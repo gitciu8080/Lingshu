@@ -86,10 +86,10 @@ export function UsageGroupTable({ title, note, rows, keyHeader, totalTokens }: {
                   <td>{row.input_tokens.toLocaleString()}</td>
                   <td>{row.output_tokens.toLocaleString()}</td>
                   <td><b>{rowTotal.toLocaleString()}</b></td>
-                  <td style={{ minWidth: 110 }}>
-                    <span style={{ fontSize: 11 }}>{percent}%</span>
-                    <span style={{ display: "block", height: 3, background: "#242424", marginTop: 4 }}>
-                      <span style={{ display: "block", height: 3, width: `${percent}%`, background: "var(--sa-accent, var(--accent))" }} />
+                  <td className="usage-pct-cell">
+                    <span className="usage-pct-num">{percent}%</span>
+                    <span className="usage-pct-bar">
+                      <span className="usage-pct-fill" style={{ width: `${percent}%` }} />
                     </span>
                   </td>
                 </tr>
@@ -151,19 +151,19 @@ function UsageGroupCard({ title, note, rows, keyHeader, totalTokens }: {
             const rowTotal = row.input_tokens + row.output_tokens;
             const percent = totalTokens > 0 ? Math.round((rowTotal / totalTokens) * 100) : 0;
             return (
-              <tr key={row.key}>
-                <td><code>{row.key}</code></td>
-                <td>{row.calls}</td>
-                <td>{row.input_tokens.toLocaleString()}</td>
-                <td>{row.output_tokens.toLocaleString()}</td>
-                <td><b>{rowTotal.toLocaleString()}</b></td>
-                <td style={{ minWidth: 110 }}>
-                  <span style={{ fontSize: 11 }}>{percent}%</span>
-                  <span style={{ display: "block", height: 3, background: "var(--line2)", marginTop: 4 }}>
-                    <span style={{ display: "block", height: 3, width: `${percent}%`, background: "var(--accent)" }} />
-                  </span>
-                </td>
-              </tr>
+                <tr key={row.key}>
+                  <td><code>{row.key}</code></td>
+                  <td>{row.calls}</td>
+                  <td>{row.input_tokens.toLocaleString()}</td>
+                  <td>{row.output_tokens.toLocaleString()}</td>
+                  <td><b>{rowTotal.toLocaleString()}</b></td>
+                  <td className="usage-pct-cell">
+                    <span className="usage-pct-num">{percent}%</span>
+                    <span className="usage-pct-bar">
+                      <span className="usage-pct-fill" style={{ width: `${percent}%` }} />
+                    </span>
+                  </td>
+                </tr>
             );
           })}
         </tbody>
@@ -223,23 +223,23 @@ function IntelCard() {
       <header>资产测绘引擎 API Key
         <span className="dash-note">FOFA / Hunter / Shodan / ZoomEye；key 加密存储，仅测绘查询使用（结果属情报，测试目标仍需授权审批）</span>
       </header>
-      <div style={{ display: "grid", gap: 14, padding: "2px 0" }}>
-        {notice && <p className="mini" style={{ margin: 0 }}>{notice}</p>}
+      <div className="intel-card-list">
+        {notice && <p className="mini intel-card-notice">{notice}</p>}
         {INTEL_PLATFORMS.map((p) => {
           const st = state[p.id] || { configured: false, email: "", hint: "", source: "" };
           const draft = drafts[p.id] || { key: "", email: "" };
           return (
-            <div key={p.id} style={{ border: "1px solid var(--line)", borderRadius: 8, padding: "10px 12px" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div key={p.id} className="intel-platform">
+              <div className="intel-platform-head">
                 <b>{p.label}</b>
                 {st.configured
                   ? <span className="mini ok">已配置 {st.email ? `(${st.email})` : st.hint} {st.source === "platform" ? "· 平台池" : ""}</span>
                   : <span className="mini muted">未配置 · {p.hint}</span>}
-                <span style={{ flex: 1 }} />
+                <span className="flex-spacer" />
                 {st.configured && <button className="quiet-button" disabled={busy === p.id} onClick={() => remove(p.id)}>删除</button>}
                 <button className="quiet-button" disabled={busy === p.id || !st.configured} onClick={() => test(p.id)}>测试连接</button>
               </div>
-              <div style={{ display: "grid", gridTemplateColumns: p.needsEmail ? "1fr 1fr auto" : "1fr auto", gap: 8, marginTop: 8 }}>
+              <div className={`intel-platform-grid ${p.needsEmail ? "with-email" : ""}`}>
                 {p.needsEmail && (
                   <input placeholder="email" value={draft.email || ""} onChange={(e) => setDrafts((d) => ({ ...d, [p.id]: { ...draft, email: e.target.value } }))} />
                 )}
@@ -683,7 +683,7 @@ export default function UserSettingsPage() {
                   outputTokens={usage.output_tokens}
                   totalTokens={usage.input_tokens + usage.output_tokens}
                 />
-                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <div className="usage-day-row">
                   <UsageDayPicker days={usageDays} onChange={setUsageDays} />
                 </div>
                 <UsageGroupCard title="按模型" note="按模型名分解的消耗" rows={usage.by_model}
@@ -704,10 +704,10 @@ export default function UserSettingsPage() {
         {tab === "c2" && profile?.role === "superadmin" && (
           <>
             <div className="dash-stats">
-              <article className="dash-stat"><RadioTower size={16} /><b style={{ fontSize: 15 }}>{c2Settings?.enabled ? "已启用" : "未启用"}</b><span>通道状态</span></article>
-              <article className="dash-stat"><KeyRound size={16} /><b style={{ fontSize: 15 }}>{c2Settings?.password_status === "ok" ? "已配置" : c2Settings?.password_status === "invalid" ? "密钥失效" : "未配置"}</b><span>RPC 凭据</span></article>
-              <article className="dash-stat"><Globe size={16} /><b style={{ fontSize: 13 }}>{c2Settings?.source === "env" ? "环境变量" : c2Settings?.source === "db" ? "界面配置" : "未配置"}</b><span>配置来源</span></article>
-              <article className="dash-stat"><CheckCircle2 size={16} /><b style={{ fontSize: 13 }}>{c2Test ? (c2Test.available ? "在线" : "不可用") : "未测试"}</b><span>连接测试</span></article>
+              <article className="dash-stat"><RadioTower size={16} /><b className="md">{c2Settings?.enabled ? "已启用" : "未启用"}</b><span>通道状态</span></article>
+              <article className="dash-stat"><KeyRound size={16} /><b className="md">{c2Settings?.password_status === "ok" ? "已配置" : c2Settings?.password_status === "invalid" ? "密钥失效" : "未配置"}</b><span>RPC 凭据</span></article>
+              <article className="dash-stat"><Globe size={16} /><b className="sm">{c2Settings?.source === "env" ? "环境变量" : c2Settings?.source === "db" ? "界面配置" : "未配置"}</b><span>配置来源</span></article>
+              <article className="dash-stat"><CheckCircle2 size={16} /><b className="sm">{c2Test ? (c2Test.available ? "在线" : "不可用") : "未测试"}</b><span>连接测试</span></article>
             </div>
             <section className="dash-card dash-wide">
               <header>msfrpcd 连接
@@ -729,8 +729,8 @@ export default function UserSettingsPage() {
                       : "msfrpcd -P 设置的密码"}
                     onChange={(e) => setC2Draft((draft) => ({ ...draft, password: e.target.value }))} />
                 </label>
-                <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <input type="checkbox" checked={c2Draft.enabled} style={{ width: 16, height: 16 }}
+                <label className="check-row">
+                  <input type="checkbox" checked={c2Draft.enabled}
                     onChange={(e) => setC2Draft((draft) => ({ ...draft, enabled: e.target.checked }))} />
                   启用 C2 通道（关闭后 c2 工具报告不可用，环境变量也不再生效）
                 </label>
@@ -770,9 +770,9 @@ export default function UserSettingsPage() {
           <>
             <div className="dash-stats">
               <article className="dash-stat"><UserCog size={16} /><b className="ellip">{profile.username}</b><span>登录名</span></article>
-              <article className="dash-stat"><ShieldAlert size={16} /><b style={{ fontSize: 15 }}>{profile.role}</b><span>角色</span></article>
-              <article className="dash-stat"><CalendarDays size={16} /><b style={{ fontSize: 13 }}>{(profile.created_at || "--").slice(0, 10)}</b><span>创建时间</span></article>
-              <article className="dash-stat"><KeyRound size={16} /><b style={{ fontSize: 13 }}>{profile.last_login ? profile.last_login.slice(0, 10) : "从未登录"}</b><span>最近登录</span></article>
+              <article className="dash-stat"><ShieldAlert size={16} /><b className="md">{profile.role}</b><span>角色</span></article>
+              <article className="dash-stat"><CalendarDays size={16} /><b className="sm">{(profile.created_at || "--").slice(0, 10)}</b><span>创建时间</span></article>
+              <article className="dash-stat"><KeyRound size={16} /><b className="sm">{profile.last_login ? profile.last_login.slice(0, 10) : "从未登录"}</b><span>最近登录</span></article>
             </div>
             <section className="dash-card dash-wide">
               <header>登录资料

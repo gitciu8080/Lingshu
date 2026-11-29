@@ -563,6 +563,13 @@ export const api = {
         path?: string; command?: string; output_chars?: number;
         target?: string;
       }[];
+      candidates: {
+        id: string; url: string; host: string; port?: number | null;
+        path: string; method: string; title: string; reason: string;
+        source: string; evidence_ids: string[]; excerpt: string;
+        in_scope: boolean;
+      }[];
+      run_mode: string;
       status: {
         available: boolean; error?: string; version?: string;
         jobs?: { id: string; name: string }[];
@@ -572,11 +579,6 @@ export const api = {
         }[];
       };
     }>(`/api/session/${encodeURIComponent(id)}/c2`),
-  c2Consent: (id: string, grant: boolean) =>
-    request<{ session_id: string; c2_approved: boolean }>(
-      `/api/session/${encodeURIComponent(id)}/c2-consent?grant=${grant}`,
-      { method: "POST" },
-    ),
   c2Settings: () => request<C2PlatformSettings>("/api/settings/c2"),
   saveC2Settings: (payload: {
     url?: string; username?: string; password?: string; enabled?: boolean;

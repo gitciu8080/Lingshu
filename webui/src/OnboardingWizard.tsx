@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   ArrowLeft, ArrowRight, Bot, BookOpen, Check, Coins, Crosshair, Database,
-  FileText, KeyRound, LayoutDashboard, ListChecks, Network, Rocket, Settings,
+  FileText, KeyRound, LayoutDashboard, ListChecks, Network, RadioTower, Rocket, Settings,
   ShieldAlert, Sparkles, UserCog, Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -44,8 +44,9 @@ function NavRailMock() {
     { n: 3, label: "资产管理", icon: Database, sep: true },
     { n: 0, label: "威胁建模", icon: ShieldAlert },
     { n: 0, label: "资产测绘", icon: Network },
-    { n: 4, label: "发现与报告", icon: FileText },
-    { n: 5, label: "Agent 设置", icon: UserCog, sep: true },
+    { n: 4, label: "C2 作战台", icon: RadioTower },
+    { n: 5, label: "发现与报告", icon: FileText },
+    { n: 6, label: "Agent 设置", icon: UserCog, sep: true },
     { n: 0, label: "用户与系统设置", icon: Settings },
     { n: 0, label: "系统工具状态", icon: Wrench },
     { n: 0, label: "本地知识库", icon: BookOpen },
@@ -84,7 +85,7 @@ function LayoutMock({ hot }: { hot: number }) {
     <div className="ob-mock">
       <div className="ob-mock-top">
         <span className="ob-mock-brand">LINGSHU</span>
-        <span className="ob-mock-chip">左侧导航栏切换十大功能视图</span>
+        <span className="ob-mock-chip">左侧导航栏切换全部功能视图</span>
       </div>
       <div className="ob-mock-body">
         {cell(1, "会话列表 + 新建任务", "side")}
@@ -178,8 +179,9 @@ export default function OnboardingWizard({
           <li><i>1</i><b>仪表板</b>：全局任务态势、成功率与 Token 用量总览</li>
           <li><i>2</i><b>控制台</b>：任务会话与智能体实时活动的主战场</li>
           <li><i>3</i><b>资产三视图</b>：资产管理 / 威胁建模 / 资产测绘，从台账到攻击面</li>
-          <li><i>4</i><b>发现与报告</b>：任务报告在线查看，PDF / Markdown / 证据 / 产物一键下载</li>
-          <li><i>5</i><b>配置四件套</b>：Agent 设置、用户与系统设置、系统工具状态、本地知识库</li>
+          <li><i>4</i><b>C2 作战台</b>：Metasploit RPC 通道授权、监听器与会话实时状态</li>
+          <li><i>5</i><b>发现与报告</b>：任务报告在线查看，PDF / Markdown / 证据 / 产物一键下载</li>
+          <li><i>6</i><b>配置四件套</b>：Agent 设置、用户与系统设置、系统工具状态、本地知识库</li>
         </ul>
       </div>
     </div>,

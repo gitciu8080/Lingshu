@@ -5,9 +5,9 @@
 1. **动作目录封闭**：只暴露 start_listener / list_sessions / session_exec /
    stop_job / kill_session / generate_payload；参数校验后调用固定的 RPC
    方法，不存在"任意模块执行"入口。
-2. **双重授权**：任务必须已经过攻击阶段审批（exploitation_approved），并且
-   操作员经 ``POST /api/session/{id}/c2-consent`` 置位 ``mission.c2_approved``。
-   Agent 没有任何工具能写这两个字段。
+2. **授权来自创建任务**：``mission.c2_approved`` 只在新建任务时按操作员勾选
+   写入（API 字段 ``c2_approved``）；作战台不提供补授权，续跑沿用 Mission
+   JSON 里的值。Agent 没有任何工具能写这个字段。
 3. **范围强制**：会话对象必须通过 ScopeRegistry（按 tunnel_peer/session_host
    判定）；LHOST 只允许本机地址或显式白名单——防止把回连地址指向第三方。
 4. **降级**：msfrpcd 未启动、凭据缺失或 msgpack 不可用时 ``status()`` 返回
@@ -54,24 +54,6 @@ class C2Error(ValueError):
 
 class C2Unavailable(RuntimeError):
     """msfrpcd 不可达或凭据未配置。"""
-
-
-# ── 操作员同意（与 Containment 同构）──────────────────────────
-# 进程级登记用于"授权后立即生效"；权威状态同时写进 Mission JSON，
-# 重启/续跑后由 mission.c2_approved 继续生效。
-_CONSENT: set[str] = set()
-
-
-def grant_consent(session_id: str) -> None:
-    _CONSENT.add(str(session_id))
-
-
-def revoke_consent(session_id: str) -> None:
-    _CONSENT.discard(str(session_id))
-
-
-def has_consent(session_id: str) -> bool:
-    return str(session_id) in _CONSENT
 
 
 # ── 配置与传输 ───────────────────────────────────────────────
@@ -242,24 +224,13 @@ def reset_token_cache() -> None:
 
 # ── 参数校验 ────────────────────────────────────────────────
 
-def _require_approved(mission: Any, session_id: str = "") -> None:
+def _require_approved(mission: Any) -> None:
+    """C2 授权只在创建任务时授予；作战台不提供补授权。"""
     approved = bool(getattr(mission, "c2_approved", False)) if mission else False
-    # 运行中的任务内存态不会因为操作员写 JSON 而刷新；进程级同意是这一窗口
-    # 的唯一生效路径（端点同时写 mission.c2_approved 与进程登记）。
-    sid = session_id or str(getattr(mission, "session_id", "") or "")
-    if not approved and sid and has_consent(sid):
-        approved = True
-        # 进程内同意是操作员刚点的；同步进内存态，后续 store.save 不会把
-        # JSON 上的 c2_approved 覆盖回 False。
-        try:
-            mission.c2_approved = True
-            mission.c2_approval_decision = "操作员授权 C2 作战（进程内同意同步）"
-        except Exception:  # noqa: BLE001 - 只读桩对象不应阻断授权判定
-            pass
     if not approved:
         raise C2Error(
-            "C2 动作需要操作员在控制台授权 C2（POST /api/session/{id}/c2-consent）；"
-            "利用审批不等于 C2 授权。"
+            "C2 未授权：授权只能在创建任务时勾选（c2_approved=true）。"
+            "请新建任务并勾选“授权 C2 持久控制”；旧任务无法补授权。"
         )
 
 

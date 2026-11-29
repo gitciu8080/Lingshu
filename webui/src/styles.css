@@ -839,9 +839,9 @@ html{font-size:16px}body,button,input,textarea,select{font-family:Inter,-apple-s
 .report-card{border:1px solid var(--line);background:var(--panel);border-radius:8px;overflow:hidden}
 .report-card>header{padding:9px 12px;background:var(--panel2);font-size:11px;font-weight:800;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px}
 .report-card>header span{margin-left:auto;color:var(--dim);font-weight:400}
-.report-body{max-height:520px;overflow:auto;padding:10px 12px;font-size:11px;line-height:1.7}
-.report-body p{margin:0 0 4px;white-space:pre-wrap;word-break:break-word;color:var(--dim)}
-.report-body p.report-h{color:var(--text);font-weight:700;margin-top:8px}
+/* 发现与报告页的 PDF 内嵌预览（Blob URL + iframe，高度与原正文预览一致） */
+.report-pdf{display:block;width:100%;height:520px;border:0;background:var(--panel2)}
+.report-empty{padding:12px}
 .evidence-records,.artifact-records{max-height:520px;overflow:auto;padding:8px 10px}
 .evidence-records details{border-bottom:1px solid var(--line2);padding:7px 2px}
 .evidence-records summary{display:flex;align-items:center;gap:8px;font-size:11px;cursor:pointer;list-style:none}
@@ -1015,3 +1015,32 @@ html{font-size:16px}body,button,input,textarea,select{font-family:Inter,-apple-s
 /* 工具结果回填元数据（result_chars/result_field 由后端下发） */
 .tool-history-detail>label{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .tool-history-detail>label .tool-result-meta{font-style:normal;font-size:10px;color:var(--dim);letter-spacing:.3px;white-space:nowrap}
+
+/* ── v2.5 UI 修复批次：内联样式收编为工具类 ── */
+/* Token 用量占比条（用户页 UsageGroupCard 与超管页 UsageGroupTable 共用） */
+.usage-day-row{display:flex;justify-content:flex-end}
+.usage-day-row.tight{margin:-12px 0 14px}
+.usage-groups{display:grid;gap:16px}
+.usage-pct-cell{min-width:110px}
+.usage-pct-num{font-size:11px}
+.usage-pct-bar{display:block;height:3px;background:var(--line2);margin-top:4px}
+.usage-pct-fill{display:block;height:3px;background:var(--sa-accent,var(--accent))}
+/* 资产测绘引擎卡片（IntelCard） */
+.intel-card-list{display:grid;gap:14px;padding:2px 0}
+.intel-card-notice{margin:0}
+.intel-platform{border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.intel-platform-head{display:flex;align-items:center;gap:10px}
+.intel-platform-grid{display:grid;grid-template-columns:1fr auto;gap:8px;margin-top:8px}
+.intel-platform-grid.with-email{grid-template-columns:1fr 1fr auto}
+.flex-spacer{flex:1}
+/* 复选框行（C2 通道启用开关） */
+.check-row{display:flex;align-items:center;gap:8px}
+.check-row input[type="checkbox"]{width:16px;height:16px}
+/* dash-stat 数值字号分档（默认 20px；长文本用 md/sm） */
+.dash-stat b.md{font-size:15px}
+.dash-stat b.sm{font-size:13px}
+/* 筛选 chip 选中态（资产测绘主机过滤） */
+.chip.selected{border-color:var(--accent)}
+/* 端点搜索框：与 .asset-search 同基样式，但不带右推 margin（工具栏内有后续按钮） */
+.map-search{min-width:220px;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:6px;padding:7px 10px;font-size:12px;outline:none}
+.map-search:focus{border-color:var(--accent)}

@@ -103,7 +103,7 @@ class ConfigTest(unittest.TestCase):
 
 
 class ApprovalGateTest(_C2Fixture):
-    async def test_actions_require_operator_consent(self) -> None:
+    async def test_actions_require_creation_time_approval(self) -> None:
         mission = _mission(c2_approved=False)
         fake = _FakeRpc()
         with patch.object(C2, "_request", fake):
@@ -118,16 +118,12 @@ class ApprovalGateTest(_C2Fixture):
                     await call()
         self.assertEqual(fake.calls, [], "未授权时不得发出任何 RPC")
 
-    async def test_process_consent_overrides_missing_mission_flag(self) -> None:
-        mission = _mission(c2_approved=False)
-        C2.grant_consent(mission.session_id)
-        try:
-            fake = _FakeRpc()
-            with patch.object(C2, "_request", fake):
-                sessions = await C2.list_sessions(mission=mission, config=self.config)
-            self.assertEqual(len(sessions), 1)
-        finally:
-            C2.revoke_consent(mission.session_id)
+    async def test_rejection_message_points_to_task_creation(self) -> None:
+        with self.assertRaises(C2.C2Error) as ctx:
+            await C2.list_sessions(
+                mission=_mission(c2_approved=False), config=self.config,
+            )
+        self.assertIn("创建任务", str(ctx.exception))
 
 
 class ListenerTest(_C2Fixture):
@@ -387,3 +383,51 @@ class DecodeTest(unittest.TestCase):
             C2._decode_rpc_value(raw),
             {"result": "success", "token": "tok-1", "nested": {"k": ["v", 1, True]}},
         )
+
+
+class CreationAuthorizationTest(unittest.IsolatedAsyncioTestCase):
+    """创建任务时的 c2_approved 必须贯通到 run_mission（作战台不再补授权）。"""
+
+    def test_request_model_accepts_flag(self) -> None:
+        from api import MissionStartRequest
+
+        req = MissionStartRequest(target="10.0.0.5", c2_approved=True)
+        self.assertTrue(req.c2_approved)
+        self.assertFalse(
+            MissionStartRequest(target="10.0.0.5").c2_approved,
+            "默认必须是未授权",
+        )
+
+    async def test_run_and_cleanup_forwards_c2_approved(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        import api
+
+        captured: dict = {}
+
+        async def fake_run_mission(**kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                phase=SimpleNamespace(value="completed"),
+                success=True, flag=None, summary="",
+            )
+
+        ctx = api.SessionContext(
+            session_id="sess-c2-forward", user_id=1, input_queue=asyncio.Queue(),
+        )
+        try:
+            with patch.object(api, "run_mission", new=fake_run_mission), patch.object(
+                api, "_flush_persistence", new=AsyncMock(),
+            ), patch.object(api.ps, "submit", new=AsyncMock()), patch.object(
+                api, "_save_long_term_memory", lambda *a, **k: None,
+            ):
+                await api._run_and_cleanup(
+                    "sess-c2-forward", ctx, "10.0.0.5", "g", "Min", "deepseek",
+                    lambda *a, **k: None, c2_approved=True,
+                )
+        finally:
+            api._terminal_contexts.pop("sess-c2-forward", None)
+            api._active_sessions.pop("sess-c2-forward", None)
+
+        self.assertIs(captured.get("c2_approved"), True)

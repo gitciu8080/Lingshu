@@ -1830,6 +1830,7 @@ async def run_mission(
     token_soft_budget: int = 0,
     mission_mode: str = "",
     auto_scope_expand: bool = False,
+    c2_approved: bool = False,
     existing_runtime: MissionRuntime | None = None,
     keep_runtime: bool = False,
     runtime_sink: dict[str, Any] | None = None,
@@ -1870,6 +1871,8 @@ async def run_mission(
         steering_state: 运行时追加指令共享状态 {"pending": str|None, "processed": bool}
         authorization_source: 审计记录中的授权入口来源（CLI 或 Agent Service）
         authorized_target: 当本地附件与网络目标同时提交时的独立网络授权目标
+        c2_approved: 创建任务时是否授权 C2 持久控制（仅新建任务生效；续跑沿用
+            Mission JSON 里的值，不会被本参数重新授予）
         existing_runtime: 常驻会话复用入口——上一回合留下的 MissionRuntime。
             仅当 keep_runtime=True 且内存 mission 与磁盘快照完全一致时才复用；
             不一致（外部进程改过状态）则忽略它、以磁盘为准重建。
@@ -2046,6 +2049,13 @@ async def run_mission(
             authorized=True,  # 系统默认所有操作均需授权
             mission_mode=mission_mode,
             auto_scope_expand=bool(auto_scope_expand),
+            # C2 授权只在创建任务时生效（作战台不提供补授权）；续跑由 Mission
+            # JSON 里的值继续生效，不会被后续 kwargs 覆盖。
+            c2_approved=bool(c2_approved),
+            c2_approval_decision=("创建任务时授权 C2 作战" if c2_approved else ""),
+            c2_approval_resolved_at=(
+                datetime.now().astimezone().isoformat() if c2_approved else ""
+            ),
             target_spec={
                 "kind": target_spec.kind,
                 "host": target_spec.host,
@@ -2086,6 +2096,12 @@ async def run_mission(
             "system", "mission_created", model=f"{provider}/{model_ver}",
             qwen_tool_call_mode=(runtime.qwen_tool_call_mode if provider == "qwen" else None),
         )
+        if c2_approved:
+            # 授权来源可追溯：作战台不再提供逐会话授权，这里就是唯一入口。
+            mission.record(
+                "operator", "c2_consent_granted_at_creation",
+                source="task_creation", mission_mode=mission_mode, run_mode=run_mode,
+            )
         available_commands = [
             {
                 key: item[key]
