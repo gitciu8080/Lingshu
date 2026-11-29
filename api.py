@@ -4339,6 +4339,22 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
 
     mission = await asyncio.to_thread(_load)
     facts = mission.get("facts") or []
+    # findings 只在落盘时保存 evidence_id；这里按 Evidence 关联验证状态，
+    # 让 UI/报告能区分“已验证漏洞”和“候选发现”，不改历史 JSON。
+    evidence_status = {
+        str(item.get("id")): ((item.get("verification") or {}).get("status") or "")
+        for item in (mission.get("evidence_records") or [])
+        if isinstance(item, dict)
+    }
+    findings = []
+    for item in mission.get("findings") or []:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        entry["verification_status"] = evidence_status.get(
+            str(entry.get("evidence_id") or ""), "",
+        )
+        findings.append(entry)
     return {
         "session_id": session_id,
         "target": mission.get("target") or "",
@@ -4362,7 +4378,7 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
         "c2_actions": mission.get("c2_actions") or [],
         "attack_chain": mission.get("attack_chain") or [],
         "hypotheses": mission.get("hypotheses") or [],
-        "findings": mission.get("findings") or [],
+        "findings": findings,
         "iocs": [f for f in facts if str(f.get("category") or "") == "ioc"],
         "verdicts": [f for f in facts if str(f.get("category") or "") == "verdict"],
         "evidence_records": mission.get("evidence_records") or [],

@@ -662,10 +662,11 @@ def extract_verify_block(report: str) -> dict | None:
 def verify_output_matches(stdout: str, expected_lines: list[str]) -> bool:
     """判定重放输出是否覆盖全部期望关键行（子串包含，大小写不敏感）。
 
-    无期望行时仅要求命令成功执行（由调用方结合 returncode 判定）。
+    没有 expected 行时返回 False：命令成功执行（rc=0）不能证明漏洞存在，
+    必须给出输出中稳定出现的关键行才算独立验证通过。
     """
     if not expected_lines:
-        return True
+        return False
     haystack = (stdout or "").lower()
     return all(line.lower() in haystack for line in expected_lines)
 

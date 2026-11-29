@@ -55,8 +55,9 @@ class VerifyOutputMatchTest(unittest.TestCase):
     def test_missing_line_fails(self) -> None:
         self.assertFalse(verify_output_matches("mysql 5.7", ["SQL syntax"]))
 
-    def test_empty_expected_passes(self) -> None:
-        self.assertTrue(verify_output_matches("", []))
+    def test_empty_expected_fails(self) -> None:
+        # 没有 expected 就无法证明漏洞：rc=0 不算验证通过。
+        self.assertFalse(verify_output_matches("", []))
 
 
 class EvidenceSchemaTest(unittest.TestCase):

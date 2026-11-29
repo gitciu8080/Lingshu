@@ -76,6 +76,7 @@ from agent.Recon import (
     create_network_recon_agent,  # 网络目标侦察 Agent
 )
 from agent.Summary import SUMMARY_EXPERT, create_summary_agent  # 对话总结与报告 Agent
+from agent.verification import verification_report_section
 from agent.Reserve import close_reverse_agent, create_reverse_agent  # 逆向分析 Agent（IDA MCP）
 from agent.ScopeAuditor import create_scope_auditor_agent  # IP 授权审核 Agent
 from agent.experts import (
@@ -1004,6 +1005,11 @@ async def run_summary_report(
         summary,
         mission.to_dict(),
     )
+    # 验证闭环是确定性事实：追加系统生成的统计与逐条状态，避免 Summary
+    # 模型把未验证发现写成成功漏洞。
+    verification_section = verification_report_section(mission)
+    if verification_section:
+        summary = summary.rstrip() + "\n\n" + verification_section
     mission.summary = summary
     mission.record(
         "Summary",
@@ -3895,6 +3901,12 @@ async def run_mission(
                 # analysis 是单实例共享专家：Attack/Reserve 内部调用会拿这把锁，
                 # 指挥官后台派工必须共用同一把，否则并发 reply。
                 role_locks={"analysis": analysis_lock},
+                # 快速模式同样执行验证闭环：收尾前重放专家报告里的 verify 块。
+                verification_runner=(
+                    lambda command: run_verification_command(
+                        command, mission_runtime.mission.target,
+                        registry=scope_registry, timeout=45)
+                ),
             )
             main_agent_prefix = "[Captain] "
             dispatch_hint = "spawn_expert 派出合适专家，或 fast_complete_mission 收尾"

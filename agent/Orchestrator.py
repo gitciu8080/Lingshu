@@ -65,8 +65,13 @@ from agent.categorize import (
     extract_verdicts,
     extract_recon_signals,
     extract_verify_block,
-    verify_output_matches,
 )
+from agent.completion import (
+    completion_gate,
+    ir_completion_gate,
+    mlps_completion_gate,
+)
+from agent.verification import verify_findings
 
 
 ORCHESTRATOR_SYS_PROMPT = load_prompt("ORCHESTRATOR")
@@ -160,59 +165,6 @@ def _auto_expand_scope_for_asset(
                    host=str(addr), source="asset_mapping")
     return True
 
-
-def mlps_completion_gate(mission: MissionState, success: bool) -> str | None:
-    """等保测评收尾闸门：success 需 ≥10 条测评单元判定 + 资产台账非空。
-
-    机序判据（防 LLM 自评放水）；返回 None 放行，否则返回补充指引。
-    """
-    if not success or mission.mission_mode != "mlps":
-        return None
-    verdicts = [
-        fact for fact in mission.facts
-        if str(fact.category or "") == "verdict"
-    ]
-    if len(verdicts) >= 10 and mission.assets:
-        return None
-    missing = []
-    if len(verdicts) < 10:
-        missing.append(
-            f"测评单元判定仅 {len(verdicts)} 条（需 ≥10 条，形如"
-            "『身份鉴别-a: 符合/部分符合/不符合』的结论）")
-    if not mission.assets:
-        missing.append("资产台账为空（需先完成测绘并登记测评对象）")
-    return (
-        "[等保判据未满足] 以成功收尾需要：\n- " + "\n- ".join(missing)
-        + "\n请继续对测评对象执行核查（可再派 Attack/Triage），"
-        "或以 success=false 记录当前进度。"
-    )
-
-
-def ir_completion_gate(mission: MissionState, success: bool) -> str | None:
-    """IR 收尾闸门：success=True 需 ≥3 步时间线 + ≥1 条 IOC 事实。
-
-    机序化判据（杜绝 LLM 自评放水）；返回 None 表示放行，否则返回
-    拒绝文案（complete_mission 原样回给 Orchestrator）。
-    """
-    if not success or mission.mission_mode != "incident_response":
-        return None
-    has_ioc = any(
-        str(fact.category or "") == "ioc" for fact in mission.facts)
-    timeline_steps = len(mission.attack_chain or [])
-    if timeline_steps >= 3 and has_ioc:
-        return None
-    missing = []
-    if timeline_steps < 3:
-        missing.append(
-            f"事件时间线仅 {timeline_steps} 步（需 ≥3：入口→动作→影响）")
-    if not has_ioc:
-        missing.append("尚无 IOC 事实（需在报告中给出外部 IP/域名/样本哈希）")
-    return (
-        "[IR 判据未满足] 应急响应任务以成功收尾需要：\n- "
-        + "\n- ".join(missing)
-        + "\n请继续补全研判（可再派专家分析日志/样本），"
-        "或改用 success=false 记录未完成结论。"
-    )
 
 # 报告回灌指挥官上下文的字符上限：全文已按原顺序登记 Evidence/findings，
 # 超限只回灌截断版，指挥官需要细节时经 view_evidence 按需检索原文。
@@ -998,7 +950,12 @@ def create_orchestrator_agent(
         _register_endpoints(
             mission, report, source=attack_agent.name, evidence_id=evidence.id,
         )
-        mission.add_attack_step(objective, report, service, cve)
+        mission.add_attack_step(
+            objective, report, service, cve, evidence_id=evidence.id,
+        )
+        # 发现与证据/验证状态绑定：报告出现在 findings 时间线，UI/报告可按
+        # evidence_id 回查 verified/failed，未验证的只算候选发现。
+        mission.add_finding(attack_agent.name, report, evidence_id=evidence.id)
         mission.finish_attempt(
             attempt,
             "success",
@@ -1794,107 +1751,8 @@ def create_orchestrator_agent(
         }
 
     async def _verify_findings() -> str:
-        """终态前独立验证 pass：重放已登记 PoC，标注 verified/failed。
-
-        只处理 confidence≥0.8 且带 replay_command 的攻击报告证据；
-        无 runner（未注入，如 fast 模式）时全部标注 skipped 并返回说明。
-        验证失败不阻断收尾——仅降 confidence 并在审计链留痕。
-        执行策略：按命令中的目标 host 分桶，同 host 串行（PoC 可能有状态
-        副作用），跨 host 并发（上限 3）；全局预算 120s，超预算的剩余项标
-        skipped 留审计——避免 N 条 PoC × 45s 串行卡死收尾。
-        """
-        stats = {"verified": 0, "failed": 0, "skipped": 0, "unverified": 0}
-
-        def _bucket_key(command: str) -> str:
-            match = re.search(
-                r"\d{1,3}(?:\.\d{1,3}){3}|[a-zA-Z][\w.-]+\.[a-zA-Z]{2,}",
-                command,
-            )
-            return match.group(0) if match else "default"
-
-        def _process(evidence, outcome: dict) -> None:
-            expected_lines = evidence.verification.get("expected_lines") or []
-            passed = (
-                not outcome.get("error")
-                and not outcome.get("timed_out")
-                and outcome.get("returncode") == 0
-                and verify_output_matches(outcome.get("stdout") or "", expected_lines)
-            )
-            verification = evidence.verification
-            verification["status"] = "verified" if passed else "failed"
-            verification["verified_at"] = datetime.now().isoformat(timespec="seconds")
-            verification["detail"] = (
-                f"rc={outcome.get('returncode')} "
-                f"stdout_tail={str(outcome.get('stdout') or '')[-200:]!r}"
-            )[:400]
-            if passed:
-                stats["verified"] += 1
-                mission.record("Orchestrator", "finding_verification_passed", **{
-                    "evidence_id": evidence.id,
-                    "expected_fingerprint": verification.get("expected_fingerprint"),
-                })
-            else:
-                stats["failed"] += 1
-                evidence.confidence = min(evidence.confidence, 0.5)
-                mission.record("Orchestrator", "finding_verification_failed", **{
-                    "evidence_id": evidence.id,
-                    "reason": outcome.get("error") or (
-                        "timeout" if outcome.get("timed_out")
-                        else f"rc={outcome.get('returncode')} 或期望输出未复现"),
-                })
-
-        buckets: dict[str, list] = {}
-        for evidence in mission.evidence_records:
-            if evidence.kind != "attack_report" or evidence.confidence < 0.8:
-                continue
-            verification = evidence.verification
-            if verification is None:
-                evidence.verification = {"status": "unverified"}
-                stats["unverified"] += 1
-                continue
-            if verification.get("status") != "unverified":
-                stats[verification.get("status", "skipped")] = stats.get(
-                    verification.get("status", "skipped"), 0) + 1
-                continue
-            command = str(verification.get("replay_command") or "")
-            if not command or verification_runner is None:
-                verification["status"] = "skipped"
-                stats["skipped"] += 1
-                continue
-            buckets.setdefault(_bucket_key(command), []).append(evidence)
-
-        if buckets:
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + 120.0
-            sem = asyncio.Semaphore(3)
-
-            async def _run_bucket(items: list) -> None:
-                async with sem:
-                    for evidence in items:
-                        if loop.time() >= deadline:
-                            evidence.verification["status"] = "skipped"
-                            evidence.verification["detail"] = "验证全局预算耗尽（120s）"
-                            stats["skipped"] += 1
-                            mission.record(
-                                "Orchestrator", "finding_verification_skipped",
-                                evidence_id=evidence.id, reason="budget",
-                            )
-                            continue
-                        outcome = await verification_runner(
-                            str(evidence.verification.get("replay_command") or ""),
-                        )
-                        _process(evidence, outcome)
-
-            await asyncio.gather(*(_run_bucket(v) for v in buckets.values()))
-        if stats["verified"] + stats["failed"] == 0:
-            return ""
-        total = stats["verified"] + stats["failed"]
-        return (
-            f"\n\n[验证器] 独立重放 PoC：✅verified={stats['verified']} "
-            f"❌failed={stats['failed']}（skipped={stats['skipped']}，"
-            f"无 PoC unverified={stats['unverified']}）。"
-            f"验证失败的发现 confidence 已降至 ≤0.5，报告中标注待复核。"
-        ) if total else ""
+        """兼容入口：验证实现已抽到 agent.verification（快速模式共用）。"""
+        return await verify_findings(mission, verification_runner)
 
     async def complete_mission(success: bool, summary: str, flag: str = "") -> str:
         """结束任务并保存长期经验。
@@ -1910,19 +1768,20 @@ def create_orchestrator_agent(
         """
         if mission.phase in {Phase.COMPLETED, Phase.FAILED}:
             return "[拒绝] 任务已经结束"
-        # 机序化收尾闸门：应急响应（时间线+IOC）/ 等保测评（判定覆盖+台账）
-        gate_message = ir_completion_gate(mission, success)
-        if gate_message is None:
-            gate_message = mlps_completion_gate(mission, success)
-        if gate_message is not None:
-            return gate_message
-        # 验证闭环：终态迁移前独立重放已登记 PoC（不阻断收尾）
+        # 先验证：重放已登记 PoC，写入 verified/failed；再走机序闸门。
+        # 顺序不能反——验证闸门依赖刚刚写入的 verification.status。
         try:
             verification_note = await _verify_findings()
             summary = summary + verification_note if verification_note else summary
         except Exception:  # noqa: BLE001 — 验证器异常不阻断收尾
             mission.record("Orchestrator", "finding_verification_error")
-        mission.flag = flag.strip() or None
+        # 机序化收尾闸门：IR 时间线+IOC / 等保判定+台账 / 验证闭环。
+        # flag 先落库：CTF 的验证闸门要用它判断“flag 或 verified PoC”。
+        if str(flag or "").strip():
+            mission.flag = str(flag).strip()
+        gate_message = completion_gate(mission, success)
+        if gate_message is not None:
+            return gate_message
         mission.success = bool(success)
         mission.summary = summary
         terminal = Phase.COMPLETED if success else Phase.FAILED

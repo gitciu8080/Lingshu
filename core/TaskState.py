@@ -597,14 +597,21 @@ class MissionState:
         if self.phase not in {Phase.FAILED, Phase.COMPLETED}:
             self.transition(Phase.FAILED, reason)
 
-    def add_finding(self, source: str, report: str) -> None:
+    def add_finding(self, source: str, report: str, *, evidence_id: str = "") -> None:
         # O8 瘦身：全文已在 evidence_records（summary 4000 上限），findings
         # 只留 2000 摘要——长任务 mission JSON 曾因三份全文线性膨胀。
-        self.findings.append({
+        # evidence_id 用于把发现关联回证据与验证状态（旧记录无此字段）。
+        entry: dict[str, Any] = {
             "timestamp": _now(), "source": source,
             "report": str(report)[:2000],
-        })
-        self.record("Orchestrator", "finding_added", source=source)
+        }
+        if evidence_id:
+            entry["evidence_id"] = str(evidence_id)
+        self.findings.append(entry)
+        self.record(
+            "Orchestrator", "finding_added", source=source,
+            evidence_id=evidence_id or "",
+        )
 
     def add_attack_step(
         self,
@@ -612,6 +619,8 @@ class MissionState:
         report: str,
         service: str = "",
         cve: str = "",
+        *,
+        evidence_id: str = "",
     ) -> None:
         step: dict[str, Any] = {
             "timestamp": _now(),
@@ -623,6 +632,8 @@ class MissionState:
             step["service"] = service
         if cve:
             step["cve"] = cve
+        if evidence_id:
+            step["evidence_id"] = str(evidence_id)
         self.attack_chain.append(step)
         self.record("Orchestrator", "attack_step_added", objective=objective)
 
@@ -1072,10 +1083,8 @@ class MissionState:
         item = next((h for h in self.hypotheses if h.id == hypothesis_id), None)
         if item is None:
             raise ValueError(f"Hypothesis 不存在: {hypothesis_id}")
-        if status is not None:
-            if status not in _HYPOTHESIS_STATUSES:
-                raise ValueError(f"非法 Hypothesis 状态: {status}")
-            item.status = status
+        if status is not None and status not in _HYPOTHESIS_STATUSES:
+            raise ValueError(f"非法 Hypothesis 状态: {status}")
         valid_evidence = {e.id for e in self.evidence_records}
         if supporting_evidence:
             item.supporting_evidence = list(dict.fromkeys([
@@ -1094,6 +1103,14 @@ class MissionState:
             item.related_actions = item.related_actions[-30:]
         if next_validation is not None:
             item.next_validation = next_validation.strip()[:1000]
+        # 确认必须挂靠证据：零证据的“已确认”只是模型自评，不能作为结论依据。
+        if status == "confirmed" and not item.supporting_evidence:
+            raise ValueError(
+                "确认假设前必须关联至少一条支持证据（supporting_evidence）；"
+                "只有威胁假设不能标记 confirmed",
+            )
+        if status is not None:
+            item.status = status
         item.updated_at = _now()
         self.record(
             "Orchestrator", "hypothesis_updated",

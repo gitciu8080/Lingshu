@@ -316,14 +316,40 @@ def _fallback_section(title: str, mission: dict[str, Any]) -> str:
     if title == "四、测试结果":
         findings = mission.get("findings") or []
         attacks = mission.get("attack_chain") or []
+        evidence_status = {
+            str(item.get("id")): ((item.get("verification") or {}).get("status") or "")
+            for item in (mission.get("evidence_records") or [])
+            if isinstance(item, dict)
+        }
+        status_labels = {
+            "verified": "已验证", "failed": "验证失败",
+            "unverified": "未验证", "skipped": "未重放",
+        }
+        counts: dict[str, int] = {}
+        for status in evidence_status.values():
+            if status:
+                counts[status] = counts.get(status, 0) + 1
         chunks = [f"# {title}"]
+        if counts:
+            chunks.append(
+                "> 验证闭环：已验证 {v} 项 / 验证失败 {f} 项 / 未验证或未重放 {u} 项。"
+                "只有“已验证”条目可作为成功漏洞结论。".format(
+                    v=counts.get("verified", 0),
+                    f=counts.get("failed", 0),
+                    u=counts.get("unverified", 0) + counts.get("skipped", 0),
+                ),
+            )
         for index, item in enumerate([*findings, *attacks][:50], 1):
+            status_label = ""
             if isinstance(item, dict):
                 name = item.get("source") or item.get("objective") or f"证据 {index}"
                 content = item.get("report") or item.get("content") or "无正文"
+                evidence_id = str(item.get("evidence_id") or "")
+                status = evidence_status.get(evidence_id, "")
+                status_label = f"【{status_labels[status]}】" if status in status_labels else ""
             else:
                 name, content = f"证据 {index}", str(item)
-            chunks.append(f"## 4.{index} {name}\n\n{content}")
+            chunks.append(f"## 4.{index} {status_label}{name}\n\n{content}")
         if len(chunks) == 1:
             chunks.append("\n本次会话未形成可验证的漏洞结论。")
         return "\n\n".join(chunks)

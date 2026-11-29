@@ -6,14 +6,19 @@
 事件链，却无法按证据回溯"谁在什么时候得出了什么"。
 
 这里只做与模式无关的那部分：证据本体 + 确定性抽取 + 发现 + 检查点。
-角色专属语义（IR 判定行、IOC、PoC 验证块、攻击链）仍留在各自调度器里，
-避免把业务判断塞进通用层。
+角色专属语义（IR 判定行、IOC、攻击链）仍留在各自调度器里；但 PoC 验证块
+必须在这里统一抽取——快速模式的专家报告也要能进入验证闭环。
 """
 from __future__ import annotations
 
 from typing import Any
 
-from agent.categorize import extract_assets, extract_endpoints, extract_recon_signals
+from agent.categorize import (
+    extract_assets,
+    extract_endpoints,
+    extract_recon_signals,
+    extract_verify_block,
+)
 
 
 def register_expert_report(
@@ -51,6 +56,16 @@ def register_expert_report(
     evidence = mission.add_evidence(
         source, kind, text, category=category, confidence=confidence,
     )
+    # 验证闭环：报告带 ```verify``` 块时登记待重放；标准/快速模式统一在这里
+    # 抽取，保证 expert_report 也能参与 verified 判定。
+    verify_block = extract_verify_block(text)
+    if verify_block is not None and evidence.verification is None:
+        evidence.verification = verify_block
+        mission.record(
+            "Orchestrator", "finding_poc_registered",
+            evidence_id=evidence.id,
+            expected_fingerprint=verify_block["expected_fingerprint"],
+        )
 
     facts_before = len(mission.facts)
     if extract_signal_facts:

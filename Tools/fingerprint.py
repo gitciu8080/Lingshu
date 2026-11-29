@@ -59,6 +59,13 @@ _FAILURE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 _SUCCESS_MARKERS = re.compile(
     r"\b(success|succeeded|confirmed|valid)\b|成功|已确认|flag\{", re.IGNORECASE,
 )
+# 否定语境里的“成功/confirmed/valid”不算成功信号（“未成功”曾命中“成功”，
+# 把失败结果标成假设证据支持）。先剔除否定片段再匹配。
+_SUCCESS_NEGATION_RE = re.compile(
+    r"(?:未|没有|不|no\s+|not\s+)"
+    r"(?:成功|确认|有效|success\w*|confirm\w*|valid\w*)",
+    re.IGNORECASE,
+)
 _FAILURE_MARKERS = re.compile(
     r"<returncode>(?!0</returncode>)-?\d+</returncode>|"
     r"^\s*(?:\[(?:[^\]]*失败|拒绝|不可用|超时|ERROR|FAILED)[^\]]*\]|"
@@ -152,7 +159,8 @@ def classify_failure(result_text: str, *, raised: bool = False) -> tuple[str | N
 
 def has_success_signal(result_text: str) -> bool:
     """确定性识别明确成功信号；普通有效输出不等同于支持假设。"""
-    return bool(_SUCCESS_MARKERS.search(result_text or ""))
+    text = _SUCCESS_NEGATION_RE.sub("", result_text or "")
+    return bool(_SUCCESS_MARKERS.search(text))
 
 
 def error_type(result_text: str) -> str | None:

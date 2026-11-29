@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
 from agentscope.agent import Agent, ReActConfig
 from agentscope.message import UserMsg
 
+from agent.completion import completion_gate
 from agent.context import build_agent_context_config
 from agent.evidence import register_expert_report
 from agent.prompt_loader import load_prompt
+from agent.verification import verify_findings
 from Tools.tool_catalog import create_tool_catalog_tools
 from Tools.tooling import (
     AllowedFunctionTool,
@@ -80,6 +82,7 @@ def create_fast_captain_agent(
     artifact_root: Any = None,
     qa_readonly: bool = False,
     role_locks: dict[str, Any] | None = None,
+    verification_runner: Callable[[str], Awaitable[dict]] | None = None,
 ) -> Agent:
     """装配快速模式指挥官。
 
@@ -325,11 +328,28 @@ def create_fast_captain_agent(
         return "\n".join(parts)
 
     async def fast_complete_mission(flag: str = "", success: bool = True, reason: str = "") -> str:
-        """收尾任务：拿到 flag 立即调用（success=False 表示放弃/失败）。"""
+        """收尾任务：拿到 flag 立即调用（success=False 表示放弃/失败）。
+
+        success=True 需要至少一条独立重放通过的发现；CTF 可用有效 flag。
+        未满足时返回拒绝文案，指挥官应继续验证或以 success=False 收尾。
+        """
         if mission.phase in {Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED}:
             return "任务已处于终态。"
-        if str(flag or "").strip():
-            mission.flag = str(flag).strip()
+        # 与标准模式同一套验证 + 闸门：先重放，再判 IR/等保/验证闭环。
+        try:
+            verification_note = await verify_findings(mission, verification_runner)
+        except Exception:  # noqa: BLE001 — 验证器异常不阻断收尾
+            mission.record("Orchestrator", "finding_verification_error")
+            verification_note = ""
+        if verification_note:
+            mission.summary = (mission.summary + verification_note)[:20000]
+        submitted_flag = str(flag or "").strip()
+        if submitted_flag:
+            mission.flag = submitted_flag
+        gate_message = completion_gate(mission, success)
+        if gate_message is not None:
+            return gate_message
+        if submitted_flag:
             mission.success = True
             mission.transition(Phase.COMPLETED, "fast_mode_complete")
         elif success:

@@ -184,7 +184,7 @@ class VerifyBucketingTest(unittest.TestCase):
             ev.verification = {
                 "status": "unverified",
                 "replay_command": f"curl http://{host}/poc",
-                "expected_lines": [],
+                "expected_lines": ["ok"],
             }
 
     def test_parallel_across_hosts(self) -> None:
