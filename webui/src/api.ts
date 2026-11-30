@@ -629,7 +629,9 @@ export const api = {
         rollback?: string; reversible?: boolean;
         result?: { returncode?: number | null } }[];
       attack_chain: { objective?: string; report?: string; service?: string;
-        cve?: string }[];
+        cve?: string; timestamp?: string; evidence_id?: string;
+        endpoint_ids?: string[]; asset_ids?: string[];
+        attempt_id?: string; anchor_source?: string }[];
       hypotheses: { id?: string; statement?: string; status?: string }[];
       findings: { source?: string; report?: string }[];
       iocs: { id: string; content: string }[];
@@ -720,6 +722,16 @@ export const api = {
     }
     return response.blob();
   },
+  artifactText: (id: string, path: string, maxBytes = 200_000) =>
+    request<{
+      path: string;
+      size: number;
+      text: string;
+      truncated: boolean;
+      binary: boolean;
+    }>(
+      `/api/session/${encodeURIComponent(id)}/artifacts/text?path=${encodeURIComponent(path)}&max_bytes=${maxBytes}`,
+    ),
   knowledgeStatus: () =>
     request<Record<string, unknown>>("/api/knowledge/status"),
   toolingCatalog: (refresh = false) =>

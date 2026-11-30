@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 let emptyEventStore: typeof import("./App").emptyEventStore;
 let mergeEventInto: typeof import("./App").mergeEventInto;
 let eventsForSession: typeof import("./App").eventsForSession;
+let formatToolOutput: typeof import("./App").formatToolOutput;
 
 beforeAll(async () => {
   const values = new Map<string, string>();
@@ -12,7 +13,33 @@ beforeAll(async () => {
     removeItem: (key: string) => values.delete(key),
     clear: () => values.clear(),
   });
-  ({ emptyEventStore, mergeEventInto, eventsForSession } = await import("./App"));
+  ({ emptyEventStore, mergeEventInto, eventsForSession, formatToolOutput } =
+    await import("./App"));
+});
+
+describe("formatToolOutput", () => {
+  it("shell 结果把 stdout 顶到前面、元数据放末尾", () => {
+    const formatted = formatToolOutput(JSON.stringify({
+      command: "id", returncode: 0, stdout: "uid=0(root)\n", stderr: "",
+    }));
+    expect(formatted).toContain("uid=0(root)");
+    expect(formatted).not.toContain('"stdout"');
+    expect(formatted).toContain("[meta]");
+    expect(formatted).toContain('"returncode":0');
+  });
+
+  it("stderr 单独成段，纯文本原样保留", () => {
+    const formatted = formatToolOutput(JSON.stringify({
+      returncode: 1, stdout: "", stderr: "permission denied",
+    }));
+    expect(formatted).toContain("[stderr]\npermission denied");
+    expect(formatToolOutput("plain output\nline2")).toBe("plain output\nline2");
+  });
+
+  it("普通 JSON 对象/数组缩进展示", () => {
+    expect(formatToolOutput('{"ok":true}')).toBe('{\n  "ok": true\n}');
+    expect(formatToolOutput("[1,2]")).toBe("[\n  1,\n  2\n]");
+  });
 });
 
 describe("Agent stream event isolation", () => {
@@ -78,6 +105,74 @@ describe("Agent stream event isolation", () => {
     expect(store.items[0].content).toBe("必须保留的已有内容");
     expect(store.items[0].event_type).toBe("text_end");
     expect(store.items[1].content).toBe("根据补充情报重新分析");
+  });
+
+  it("merges the streamed tool_result into the existing tool entry", () => {
+    const store = emptyEventStore();
+    mergeEventInto(store, {
+      event_type: "tool_call_start",
+      agent_name: "Mike",
+      tool_call_id: "call-1",
+      tool_name: "scoped_shell",
+    });
+    mergeEventInto(store, {
+      event_type: "tool_call_delta",
+      agent_name: "Mike",
+      tool_call_id: "call-1",
+      delta: '{"command": "id"}',
+    });
+    mergeEventInto(store, {
+      event_type: "tool_call_end",
+      agent_name: "Mike",
+      tool_call_id: "call-1",
+      tool_name: "scoped_shell",
+      output: "",
+      result_returned: true,
+      result_chars: 12,
+    });
+    mergeEventInto(store, {
+      event_type: "tool_result",
+      agent_name: "Mike",
+      tool_call_id: "call-1",
+      tool_name: "scoped_shell",
+      output: "uid=0(root)\n",
+      output_chars: 12,
+      truncated: false,
+      state: "success",
+    });
+
+    expect(store.toolItems).toHaveLength(1);
+    const entry = store.toolItems[0];
+    expect(entry.event_type).toBe("tool_call_end");
+    expect(entry.output).toBe("uid=0(root)\n");
+    expect(entry.output_chars).toBe(12);
+    expect(entry.state).toBe("success");
+    expect(entry.full_args).toBe('{"command": "id"}');
+  });
+
+  it("does not let a late empty tool_call_end wipe an earlier tool_result", () => {
+    const store = emptyEventStore();
+    mergeEventInto(store, {
+      event_type: "tool_result",
+      agent_name: "Mike",
+      tool_call_id: "call-2",
+      tool_name: "scoped_shell",
+      output: "already streamed",
+      output_chars: 16,
+      truncated: false,
+    });
+    mergeEventInto(store, {
+      event_type: "tool_call_end",
+      agent_name: "Mike",
+      tool_call_id: "call-2",
+      tool_name: "scoped_shell",
+      output: "",
+      result_returned: true,
+      result_chars: 0,
+    });
+
+    expect(store.toolItems).toHaveLength(1);
+    expect(store.toolItems[0].output).toBe("already streamed");
   });
 
   it("deduplicates the persisted echo of an optimistic user message", () => {

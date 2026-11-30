@@ -760,7 +760,8 @@ export default function UserSettingsPage() {
                 启动示例：<code>msfrpcd -S -n -f -U msf -P &lt;password&gt;</code>。
                 关闭 SSL 时地址用 <code>http://</code>；界面未配置时回退
                 <code> LINGSHU_MSF_RPC_URL/USER/PASSWORD</code> 环境变量。
-                这里只配置连接；任务内是否允许 C2 动作仍由「C2 作战台」按会话授权。
+                这里只配置连接；是否允许 C2 由创建任务时勾选「授权 C2 持久控制」决定
+                （授权后不可补授，作战台只读展示授权与已实施目标）。
               </p>
             </section>
           </>

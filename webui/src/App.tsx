@@ -615,6 +615,42 @@ export function mergeEventInto(store: EventStore, value: Event): void {
     return;
   }
 
+  // 工具结果正文由 ToolResult* 流事件单独推送（tool_call_end 的 output 恒为
+  // 空串）。按 tool_call_id 合并进已有的工具条目；若结果先到则新建条目。
+  if (kind === "tool_result") {
+    const id = String(data.tool_call_id || "");
+    if (!id) return;
+    const index = store.toolIndex.get(id) ?? -1;
+    const previous = index >= 0 ? store.items[index] : undefined;
+    const previousData = previous ? dataOf(previous) : {};
+    const output = String(data.output || "");
+    const merged: Event = {
+      ...(previous || {}),
+      ...event,
+      event_type: "tool_call_end",
+      tool_call_id: id,
+      tool_name: String(data.tool_name || previousData.tool_name || ""),
+      output,
+      output_chars: Number(data.output_chars || output.length),
+      result_returned: true,
+      result_chars: Number(data.output_chars || output.length),
+      truncated: Boolean(data.truncated),
+      state: String(data.state || ""),
+    };
+    if (index >= 0) {
+      store.items[index] = merged;
+      const toolListIndex = store.toolListIndex.get(id);
+      if (toolListIndex !== undefined) store.toolItems[toolListIndex] = merged;
+      return;
+    }
+    const nextIndex = store.items.length;
+    store.items.push(merged);
+    store.toolItems.push(merged);
+    store.toolIndex.set(id, nextIndex);
+    store.toolListIndex.set(id, store.toolItems.length - 1);
+    return;
+  }
+
   if (kind.startsWith("tool_call")) {
     const id = String(data.tool_call_id || data.reply_id || "");
     const index = id ? store.toolIndex.get(id) ?? -1 : -1;
@@ -625,6 +661,7 @@ export function mergeEventInto(store: EventStore, value: Event): void {
       data.full_args ||
         (String(previousData.full_args || "") + String(data.delta || "")),
     );
+    const output = String(data.output || previousData.output || "");
     const merged: Event = {
       ...(previous || {}),
       ...event,
@@ -632,6 +669,17 @@ export function mergeEventInto(store: EventStore, value: Event): void {
       tool_call_id: id,
       tool_name: String(data.tool_name || previousData.tool_name || ""),
       full_args: fullArgs,
+      // ToolCallEnd 可能先于 tool_result 到达：空 output 不能覆盖已收到的结果。
+      output,
+      output_chars: Number(data.output_chars || previousData.output_chars || 0),
+      result_returned: Boolean(
+        data.result_returned || previousData.result_returned || output,
+      ),
+      result_chars: Number(
+        data.result_chars || previousData.result_chars || output.length,
+      ),
+      truncated: Boolean(data.truncated ?? previousData.truncated),
+      state: String(data.state || previousData.state || ""),
     };
     if (index >= 0) {
       store.items[index] = merged;
@@ -859,6 +907,46 @@ function ToolArgumentsObject({ value }: { value: Record<string, unknown> }) {
   );
 }
 
+const TOOL_STATE_LABELS: Record<string, string> = {
+  success: "成功",
+  error: "失败",
+  denied: "拒绝",
+  interrupted: "中断",
+};
+
+/** 结构化工具结果按 JSON 缩进展示；纯文本原样保留换行。
+ *  shell 类工具返回 {stdout, stderr, returncode}，直接把 stdout 顶到前面，
+ *  元数据（返回码/超时/错误）放到末尾，避免用户在转义 JSON 里找输出。 */
+export function formatToolOutput(raw: string): string {
+  const text = raw.trim();
+  if (!text || (text[0] !== "{" && text[0] !== "[")) return raw;
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const record = value as Record<string, unknown>;
+      const stdout = typeof record.stdout === "string" ? record.stdout : "";
+      const stderr = typeof record.stderr === "string" ? record.stderr : "";
+      if (stdout.trim() || stderr.trim()) {
+        const parts: string[] = [];
+        if (stdout.trim()) parts.push(stdout.replace(/\s+$/, ""));
+        if (stderr.trim()) parts.push(`[stderr]\n${stderr.replace(/\s+$/, "")}`);
+        const extras = Object.fromEntries(
+          Object.entries(record).filter(
+            ([key]) => key !== "stdout" && key !== "stderr",
+          ),
+        );
+        if (Object.keys(extras).length) {
+          parts.push(`[meta] ${JSON.stringify(extras)}`);
+        }
+        return parts.join("\n\n");
+      }
+    }
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
 const ToolHistoryEntry = memo(function ToolHistoryEntry({
   event,
   isLatest,
@@ -872,10 +960,12 @@ const ToolHistoryEntry = memo(function ToolHistoryEntry({
   const toolName = String(data.tool_name || "执行工具");
   const args = String(data.full_args || "");
   const output = String(data.output || "");
-  // 后端在 tool_call_end 里已经带了回填元数据（main.py 的 result_* 三字段），
-  // 但此前前端完全没用——面板看不出"结果到底回没回来、多大、来自哪个字段"。
-  const resultChars = Number(data.result_chars || 0);
-  const resultField = String(data.result_field || "");
+  // tool_result 事件（AgentScope ToolResult* 流）携带正文；旧会话只有
+  // result_chars 元数据，没有正文。
+  const outputChars = Number(data.output_chars || data.result_chars || 0);
+  const truncated = Boolean(data.truncated);
+  const state = String(data.state || "");
+  const stateLabel = TOOL_STATE_LABELS[state] || state;
   const resultReturned = Boolean(data.result_returned);
   const formatArgs = (raw: unknown) => {
     const text = String(raw || "").trim();
@@ -902,25 +992,33 @@ const ToolHistoryEntry = memo(function ToolHistoryEntry({
           {formatArgs(args) || <em>未提供参数</em>}
           <label>
             工具结果
-            {resultReturned && resultChars > 0 && (
+            {resultReturned && outputChars > 0 ? (
               <em className="tool-result-meta">
-                {resultChars.toLocaleString()} 字符
-                {resultField || "未知"}
+                {outputChars.toLocaleString()} 字符
+                {truncated ? " · 已截断" : ""}
+                {stateLabel ? ` · ${stateLabel}` : ""}
               </em>
-            )}
+            ) : stateLabel ? (
+              <em className="tool-result-meta">{stateLabel}</em>
+            ) : null}
           </label>
           {output ? (
-            <div className="tool-history-output">
-              <MarkdownContent>{output}</MarkdownContent>
-            </div>
-          ) : resultChars > 0 ? (
+            <pre
+              className={`tool-history-output${
+                state === "error" || state === "denied" ? " error" : ""
+              }`}
+            >
+              {formatToolOutput(output)}
+            </pre>
+          ) : outputChars > 0 ? (
             <p className="empty-note">
-              结果未内联（{resultChars.toLocaleString()} 字符，来源
-              {resultField || "未知"}）：完整 stdout/stderr 在该会话工作区的
-              artifacts/&lt;角色&gt;/tool-*/ 下。
+              旧会话未记录内联输出（{outputChars.toLocaleString()} 字符）。
+              完整内容见任务产物中的 stdout.txt / stderr.txt。
             </p>
           ) : (
-            <p className="empty-note">该工具未返回文本结果。</p>
+            <p className="empty-note">
+              该工具未返回文本结果（可能为二进制/多模态输出）。
+            </p>
           )}
         </div>
       )}

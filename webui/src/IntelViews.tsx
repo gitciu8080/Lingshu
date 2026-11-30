@@ -1,8 +1,12 @@
 /* 灵枢情报视图：导航栏 / 仪表板 / 资产管理 / 威胁建模 / 资产测绘。
    数据源：/api/dashboard 与 /api/session/{id}/intel；图表全部内联 SVG。 */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ChevronLeft, ChevronRight, Crosshair, Database, FileText, Gauge, LayoutDashboard, LogOut, Menu, Moon, Network, Radar, RadioTower, Search, Settings, ShieldAlert, Sparkles, Sun, Target, TrendingUp, UserCog, Wrench } from "lucide-react";
+import { Activity, ChevronLeft, ChevronRight, Crosshair, Database, FileText, Gauge, Globe, LayoutDashboard, LogOut, Menu, Moon, Network, Radar, RadioTower, Search, Settings, ShieldAlert, Sparkles, Sun, TrendingUp, UserCog, Wrench } from "lucide-react";
 import { api, Session, stream } from "./api";
+import { formatTokens } from "./UserSettings";
+import { aggregateHosts, AssetDetailDialog, AssetTopology, buildMappingJson, exportMappingCsv, HostCards, resolveHostDetail, topPortDistribution, topServiceDistribution, type AssetDetail } from "./AssetMap";
+import { ArtifactPanel, EvidencePanel, TimelineCard } from "./ReportPanels";
+import { buildThreatTree, ThreatDetailDialog, ThreatGraphPanel, ThreatTreePanel, type ThreatNode } from "./ThreatModel";
 import lightLogo from "./logo2.png";
 import darkLogo from "./logored.png";
 
@@ -159,12 +163,16 @@ export type SessionIntel = {
     rollback?: string; reversible?: boolean;
     result?: { returncode?: number | null } }[];
   attack_chain: { objective?: string; report?: string; service?: string;
-                  cve?: string; timestamp?: string }[];
+                  cve?: string; timestamp?: string; evidence_id?: string;
+                  endpoint_ids?: string[]; asset_ids?: string[];
+                  attempt_id?: string; anchor_source?: string }[];
   hypotheses: { id?: string; statement?: string; status?: string;
-                confidence?: number }[];
+    confidence?: number; supporting_evidence?: string[];
+    opposing_evidence?: string[]; next_validation?: string }[];
   findings: { source?: string; report?: string }[];
   iocs: { id: string; content: string }[];
-  verdicts: { id: string; content: string }[];
+  verdicts: { id: string; content: string; source?: string;
+    evidence_ids?: string[]; confidence?: number; created_at?: string }[];
   evidence_records: { id: string; source: string; kind: string;
     summary: string; category: string; confidence: number;
     created_at: string;
@@ -305,7 +313,8 @@ export function DashboardView({ onOpenSession }: { onOpenSession: (id: string) =
     { label: "完成 / 成功率", value: `${data.settled_completed ?? data.by_status.completed ?? 0} / ${data.success_rate ?? "—"}%`, icon: TrendingUp },
     { label: "资产台账", value: data.assets_total, icon: Database },
     { label: "等保判定", value: data.mlps_verdicts, icon: ShieldAlert },
-    { label: "Token 用量(30d)", value: data.token_usage.total_tokens ?? "—", icon: Gauge },
+    { label: "Token 用量(30d)", value: data.token_usage.total_tokens != null
+      ? formatTokens(data.token_usage.total_tokens) : "—", icon: Gauge },
   ];
   return (
     <>
@@ -442,111 +451,100 @@ export function AssetsView({ sessions, activeId, onSelect }: {
   );
 }
 
-/* ── 威胁建模（思维导图 SVG）── */
+/* ── 威胁建模（路径 → 内容 → 漏洞 / 假设；树列表 / 思维导图双视图）── */
 
 export function ThreatsView({ sessions, activeId, onSelect }: {
   sessions: Session[]; activeId: string; onSelect: (id: string) => void;
 }) {
-  const { intel, loading } = useSessionIntel(activeId);
-  const graph = useMemo(() => {
-    if (!intel) return null;
-    const chain = intel.attack_chain || [];
-    const chainNodes = chain.slice(-8).map((step, index) => ({
-      id: `c${index}`, label: String(step.objective || "攻击步骤").slice(0, 22),
-      sub: [step.service, step.cve].filter(Boolean).join(" · ") || "攻击步骤",
-      kind: "chain" as const,
-    }));
-    const threats = (intel.hypotheses || []).slice(-6).map((h, index) => ({
-      id: `h${index}`,
-      label: String(h.statement || "假设").slice(0, 26),
-      sub: String(h.status || "active"),
-      kind: h.status === "rejected" ? ("rejected" as const) : ("threat" as const),
-    }));
-    const rootX = 130, rootY = 240;
-    const chainX = 380;
-    const chainStep = 78;
-    const threatX = 380;
-    const threatStep = 64;
-    const chainYs = chainNodes.map((_, index) =>
-      60 + index * chainStep + (240 - chainNodes.length * chainStep) / 2);
-    const threatCount = threats.length;
-    const threatYs = threats.map((_, index) =>
-      (chainNodes.length ? 240 : 140) + (index - (threatCount - 1) / 2) * threatStep);
-    const nodes = [
-      { id: "root", x: rootX, y: rootY, label: "攻击目标", sub: intel.target.slice(-30), kind: "root" as const },
-      ...chainNodes.map((node, index) => ({ ...node, x: chainX, y: chainYs[index] })),
-      ...threats.map((node, index) => ({ ...node, x: threatX + 260, y: threatYs[index] })),
-    ];
-    const edges = [
-      ...chainNodes.map((_, index) => ({
-        from: "root", to: `c${index}`,
-        color: index === chainNodes.length - 1 ? "var(--attack)" : "var(--recon)",
-      })),
-      ...threats.map((_, index) => ({
-        from: "root", to: `h${index}`,
-        color: threats[index].kind === "rejected" ? "var(--dim)" : "var(--brain)",
-      })),
-    ];
-    const height = Math.max(420, 60 + Math.max(chainNodes.length * chainStep,
-      threatCount * threatStep) + 60);
-    return { nodes, edges, width: 980, height };
-  }, [intel]);
+  const [tick, setTick] = useState(0);
+  const { intel, loading } = useSessionIntel(activeId, tick);
+  const [layout, setLayout] = useState<"tree" | "graph">("tree");
+  const [selected, setSelected] = useState<ThreatNode | null>(null);
+  const activeSession = sessions.find((item) => item.id === activeId);
+  // 端点登记走 endpoint_updated 增量事件：与资产测绘同款防抖重取（300ms 合并窗口）
+  const refreshTimer = useRef<number | null>(null);
+  const scheduleRefresh = () => {
+    if (refreshTimer.current !== null) return;
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = null;
+      setTick((value) => value + 1);
+    }, 300);
+  };
+  useEffect(() => {
+    if (!activeId || !activeSession?.is_live) return;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        for await (const event of stream(
+          activeId, controller.signal, Number.MAX_SAFE_INTEGER,
+        )) {
+          const kind = String(event.type || event.event_type || "");
+          if (kind === "endpoint_updated") {
+            scheduleRefresh();
+          }
+          if (kind === "mission_end" || kind === "mission_cancelled") {
+            scheduleRefresh();
+            break;
+          }
+        }
+      } catch {
+        /* 视图卸载或连接中断：初次拉取已给出当前快照 */
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (refreshTimer.current !== null) {
+        window.clearTimeout(refreshTimer.current);
+        refreshTimer.current = null;
+      }
+    };
+  }, [activeId, activeSession?.is_live]);
+  useEffect(() => { setSelected(null); }, [activeId]);
+  const root = useMemo(() => (intel ? buildThreatTree(intel) : null), [intel]);
 
   return (
     <>
       <ViewHeader
-        title="威胁建模" sub="THREAT MODEL / 攻击链与假设的思维导图视图"
+        title="威胁建模" sub="THREAT MODEL / 访问路径 → 路径下内容 → 漏洞（点击节点查看详情）"
       />
       <div className="intel-layout">
       <SessionListPanel sessions={sessions} activeId={activeId} onSelect={onSelect} />
       <div className="intel-content">
-            {!activeId ? <EmptyHint text="选择一个任务查看威胁建模" /> : !intel ? (
-        <EmptyHint text={loading ? "加载中…" : "该任务暂无威胁数据"} />
-      ) : (
-        <>
-                    <div className="threat-chips">
-            <span className="chip">攻击链 {intel.attack_chain.length}</span>
-            <span className="chip">假设 {intel.hypotheses.length}</span>
-            <span className="chip">发现 {intel.findings.length}</span>
-            <span className="chip">IOC {intel.iocs.length}</span>
-            {intel.flag && <span className="chip ok">FLAG ✓</span>}
-          </div>
-          <div className="graph-canvas">
-            {graph && graph.nodes.length > 1 ? (
-              <svg viewBox={`0 0 ${graph.width} ${graph.height}`} className="graph-svg">
-                {graph.edges.map((edge, index) => {
-                  const from = graph.nodes.find((n) => n.id === edge.from);
-                  const to = graph.nodes.find((n) => n.id === edge.to);
-                  if (!from || !to) return null;
-                  const x1 = from.x + 110, y1 = from.y;
-                  const x2 = to.x - 8, y2 = to.y;
-                  return <path key={index}
-                    d={`M ${x1} ${y1} C ${x1 + 70} ${y1}, ${x2 - 70} ${y2}, ${x2} ${y2}`}
-                    fill="none" stroke={edge.color} strokeWidth={1.6} opacity={0.75} />;
-                })}
-                {graph.nodes.map((node) => (
-                  <g key={node.id} transform={`translate(${node.x - 110}, ${node.y - 26})`}
-                    className={`graph-node ${node.kind}`}>
-                    <rect width={220} height={52} rx={7} />
-                    <text x={12} y={22}>{node.label}</text>
-                    <text x={12} y={40} className="node-sub">{node.sub}</text>
-                  </g>
-                ))}
-              </svg>
-            ) : <EmptyHint text="攻击链与假设尚未产生（先在控制台推进任务）" />}
-          </div>
-          {!!intel.iocs.length && (
-            <div className="ioc-strip">
-              <b>IOC：</b>
-              {intel.iocs.slice(0, 12).map((ioc) => (
-                <code key={ioc.id}>{ioc.content.replace("IOC[", "").replace("]: ", " ↦ ")}</code>
-              ))}
+        {!activeId ? <EmptyHint text="选择一个任务查看威胁建模" /> : !intel ? (
+          <EmptyHint text={loading ? "加载中…" : "该任务暂无威胁数据"} />
+        ) : (
+          <>
+            <div className="threat-chips">
+              <span className="chip">攻击链 {intel.attack_chain.length}</span>
+              <span className="chip">端点 {intel.endpoints?.length || 0}</span>
+              <span className="chip">假设 {intel.hypotheses.length}</span>
+              <span className="chip">发现 {intel.findings.length}</span>
+              <span className="chip">IOC {intel.iocs.length}</span>
+              {intel.flag && <span className="chip ok">FLAG ✓</span>}
             </div>
-          )}
-        </>
-      )}
+            <div className="map-toolbar">
+              <select value={layout} onChange={(e) => setLayout(e.target.value as typeof layout)}>
+                <option value="tree">树列表</option>
+                <option value="graph">思维导图</option>
+              </select>
+              {activeSession?.is_live ? <span className="chip">运行中 · 实时更新</span> : null}
+            </div>
+            {layout === "tree"
+              ? <ThreatTreePanel root={root!} onSelect={setSelected} />
+              : <ThreatGraphPanel root={root!} onSelect={setSelected} />}
+            {!!intel.iocs.length && (
+              <div className="ioc-strip">
+                <b>IOC：</b>
+                {intel.iocs.slice(0, 12).map((ioc) => (
+                  <code key={ioc.id}>{ioc.content.replace("IOC[", "").replace("]: ", " ↦ ")}</code>
+                ))}
+              </div>
+            )}
+          </>
+        )}
       </div>
       </div>
+      <ThreatDetailDialog node={selected} onClose={() => setSelected(null)} />
     </>
   );
 }
@@ -562,21 +560,11 @@ function saveBlob(name: string, blob: Blob): void {
   URL.revokeObjectURL(url);
 }
 
-function attemptDuration(start?: string, end?: string): string {
-  if (!start || !end) return "—";
-  const ms = new Date(end).getTime() - new Date(start).getTime();
-  if (!Number.isFinite(ms) || ms < 0) return "—";
-  return ms < 1000 ? "<1s" : `${Math.round(ms / 1000)}s`;
-}
-
-const ATTEMPT_STATUS_LABELS: Record<string, string> = {
-  running: "进行中", success: "成功", failure: "失败", interrupted: "中断",
-};
-
 export function ReportsView({ sessions, activeId, onSelect }: {
   sessions: Session[]; activeId: string; onSelect: (id: string) => void;
 }) {
   const { intel, loading } = useSessionIntel(activeId);
+  const activeSession = sessions.find((item) => item.id === activeId);
   const attempts = intel?.attempts ?? [];
   const [consent, setConsent] = useState<boolean | null>(null);
   const [consentBusy, setConsentBusy] = useState(false);
@@ -647,8 +635,14 @@ export function ReportsView({ sessions, activeId, onSelect }: {
   };
 
   const records = intel?.evidence_records || [];
-  const verdictColor: Record<string, string> = {
-    verified: "ok", failed: "err", unverified: "",
+  const downloadArtifact = async (path: string) => {
+    if (!activeId) return;
+    try {
+      setNotice("下载中…");
+      const blob = await api.artifactFile(activeId, path);
+      saveBlob(path.split("/").pop() || "artifact", blob);
+      setNotice("已下载");
+    } catch (err) { setNotice(`产物下载失败：${String(err)}`); }
   };
 
   return (
@@ -732,88 +726,34 @@ export function ReportsView({ sessions, activeId, onSelect }: {
               )}
             </section>
           ) : null}
-          {attempts.length ? (
-            <section className="report-card">
-              <header>行动时间线 <span>{attempts.length}</span></header>
-              <div className="superadmin-table-wrap">
-                <table className="superadmin-table">
-                  <thead>
-                    <tr>
-                      <th>开始</th><th>动作</th><th>专家</th><th>目标</th>
-                      <th>状态</th><th>耗时</th><th>信息增益</th><th>结果</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {attempts.slice(-40).reverse().map((item) => (
-                      <tr key={item.id}>
-                        <td>{item.started_at ? item.started_at.slice(11, 19) : "—"}</td>
-                        <td><code>{item.action_type}</code></td>
-                        <td>{item.agent}</td>
-                        <td>{item.target}</td>
-                        <td>{ATTEMPT_STATUS_LABELS[item.status] || item.status}</td>
-                        <td>{attemptDuration(item.started_at, item.completed_at)}</td>
-                        <td>{item.information_gain || "—"}</td>
-                        <td>{(item.result_summary || "").slice(0, 80) || "—"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          ) : null}
-          <div className="reports-grid">
-            <section className="report-card">
-              <header>测评报告预览 {pdfUrl ? "" : "（暂无，任务收尾后生成）"}</header>
-              {pdfUrl ? (
-                <iframe
-                  className="report-pdf"
-                  src={pdfUrl}
-                  title="测评报告 PDF 预览"
-                />
-              ) : (
-                <p className="mini muted report-empty">任务收尾后 Summary 智能体生成报告，此处可在线预览与下载。</p>
-              )}
-            </section>
-            <section className="report-card">
-              <header>证据记录 <span>{records.length}</span></header>
-              <div className="evidence-records">
-                {records.length ? records.slice().reverse().map((item) => (
-                  <details key={item.id} className="evidence-line">
-                    <summary>
-                      <b>{item.id}</b>
-                      <span>{item.source}</span>
-                      <i className={item.kind === "attack_report" ? "attack" : ""}>{item.kind}</i>
-                      {item.verification?.status && (
-                        <em className={verdictColor[item.verification.status] || ""}>
-                          {item.verification.status}
-                        </em>
-                      )}
-                    </summary>
-                    <p>{item.summary.slice(0, 600)}</p>
-                    <small>{item.category || "—"} · 置信度 {Math.round((item.confidence || 0) * 100)}% · {String(item.created_at || "").slice(0, 19)}</small>
-                  </details>
-                )) : <p className="mini muted">暂无证据记录。</p>}
-              </div>
-            </section>
-            <section className="report-card">
-              <header>任务产物 <span>{artifacts.length}</span></header>
-              <div className="artifact-records">
-                {artifacts.length ? artifacts.slice().reverse().map((item) => (
-                  <button key={item.path} className="artifact-row" onClick={async () => {
-                    try {
-                      setNotice("下载中…");
-                      const blob = await api.artifactFile(activeId, item.path);
-                      saveBlob(item.path.split("/").pop() || "artifact", blob);
-                      setNotice("已下载");
-                    } catch (err) { setNotice(String(err)); }
-                  }} title={`下载 ${item.path}`}>
-                    <b>{item.path.split("/").pop()}</b>
-                    <small>{item.path}</small>
-                    <em>{Math.max(1, Math.round(item.size / 1024))} KB</em>
-                  </button>
-                )) : <p className="mini muted">暂无产物文件；工具输出与截图落盘后在此显示。</p>}
-              </div>
-            </section>
+          <div className="reports-split">
+            <div className="reports-split-pdf">
+              <section className="report-card">
+                <header>测评报告预览 {pdfUrl ? "" : "（暂无，任务收尾后生成）"}</header>
+                {pdfUrl ? (
+                  <iframe
+                    className="report-pdf"
+                    src={pdfUrl}
+                    title="测评报告 PDF 预览"
+                  />
+                ) : (
+                  <p className="mini muted report-empty">任务收尾后 Summary 智能体生成报告，此处可在线预览与下载。</p>
+                )}
+              </section>
+            </div>
+            <div className="reports-split-side">
+              <TimelineCard
+                attempts={attempts}
+                evidenceRecords={records}
+                live={activeSession?.is_live === true}
+              />
+              <EvidencePanel records={records} />
+              <ArtifactPanel
+                sessionId={activeId}
+                artifacts={artifacts}
+                onDownload={(path) => void downloadArtifact(path)}
+              />
+            </div>
           </div>
         </>
       )}
@@ -823,25 +763,23 @@ export function ReportsView({ sessions, activeId, onSelect }: {
   );
 }
 
-/* ── 资产测绘（拓扑图 SVG）── */
+/* ── 资产测绘（交互拓扑 + 主机画像 + 分布统计 + 导出）── */
 
-function groupKey(host: string): string {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
-    const parts = host.split(".");
-    return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
-  }
-  const parts = host.split(".");
-  return parts.length > 2 ? parts.slice(-2).join(".") : host;
-}
+/* 分布环形图的切片配色（按序循环取用） */
+const DIST_PALETTE = [
+  "var(--accent)", "var(--recon)", "var(--orchestrator)",
+  "var(--analysis)", "var(--brain)", "var(--system)",
+];
 
 export function MappingView({ sessions, activeId, onSelect }: {
   sessions: Session[]; activeId: string; onSelect: (id: string) => void;
 }) {
   const [tick, setTick] = useState(0);
   const { intel, loading } = useSessionIntel(activeId, tick);
-  const [layout, setLayout] = useState<"grouped" | "tree">("grouped");
+  const [hostView, setHostView] = useState<"cards" | "table">("cards");
   const [hostFilter, setHostFilter] = useState("");
   const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState<AssetDetail | null>(null);
   const activeSession = sessions.find((item) => item.id === activeId);
   // 端点由专家报告增量登记：订阅会话 SSE，收到 endpoint_updated 就重取，
   // 不再按固定 20 秒轮询。afterSeq 取最大安全整数——历史由初次拉取负责，
@@ -885,56 +823,13 @@ export function MappingView({ sessions, activeId, onSelect }: {
       }
     };
   }, [activeId, activeSession?.is_live]);
-  const graph = useMemo(() => {
-    if (!intel || !intel.assets.length) return null;
-    const groups = new Map<string, typeof intel.assets>();
-    for (const asset of intel.assets) {
-      const key = groupKey(asset.host);
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key)!.push(asset);
-    }
-    const rootX = 70, rootY = 200;
-    const groupX = 330;
-    const nodes: { id: string; x: number; y: number; label: string;
-                   sub: string; kind: string }[] = [
-      { id: "root", x: rootX, y: rootY, label: "攻击目标",
-        sub: intel.target.slice(-26), kind: "root" },
-    ];
-    const edges: { from: string; to: string; color: string }[] = [];
-    const groupEntries = [...groups.entries()];
-    if (layout === "tree") {
-      // 层次分组：目标 → 各资产（拍平）
-      const step = Math.min(58, 420 / Math.max(1, intel.assets.length));
-      const startY = 200 - ((intel.assets.length - 1) * step) / 2;
-      intel.assets.slice(0, 14).forEach((asset, index) => {
-        nodes.push({ id: `a${index}`, x: 380, y: startY + index * step,
-          label: asset.host, sub: asset.service || (asset.port ? `:${asset.port}` : ""),
-          kind: "asset" });
-        edges.push({ from: "root", to: `a${index}`, color: "var(--recon)" });
-      });
-    } else {
-      // 成组思维导图：目标 → 分组 → 资产
-      const groupStep = Math.max(120, 520 / Math.max(1, groupEntries.length));
-      groupEntries.forEach(([key, items], gIndex) => {
-        const gY = 60 + gIndex * groupStep + groupStep / 2;
-        nodes.push({ id: `g${gIndex}`, x: groupX, y: gY, label: key,
-          sub: `${items.length} 项资产`, kind: "group" });
-        edges.push({ from: "root", to: `g${gIndex}`, color: "var(--orchestrator)" });
-        items.slice(0, 6).forEach((asset, aIndex) => {
-          const aY = gY + (aIndex - (Math.min(items.length, 6) - 1) / 2) * 44;
-          nodes.push({ id: `g${gIndex}a${aIndex}`, x: 660, y: aY,
-            label: asset.host,
-            sub: asset.service || (asset.port ? `:${asset.port}` : ""),
-            kind: "asset" });
-          edges.push({ from: `g${gIndex}`, to: `g${gIndex}a${aIndex}`,
-            color: "var(--line)" });
-        });
-      });
-    }
-    const height = Math.max(440, 80 + Math.max(
-      groupEntries.length * 130, intel.assets.length * 46));
-    return { nodes, edges, width: 1020, height };
-  }, [intel, layout]);
+  useEffect(() => { setSelected(null); }, [activeId]);
+
+  // 主机聚合画像 / 端口与服务分布（AssetMap 纯函数）
+  const hosts = useMemo(() => (intel ? aggregateHosts(intel) : []), [intel]);
+  const portDist = useMemo(() => (intel ? topPortDistribution(intel) : []), [intel]);
+  const serviceDist = useMemo(() => (intel ? topServiceDistribution(intel) : []), [intel]);
+  const assets = intel?.assets ?? [];
 
   // intel 可能为 null（未选会话/加载失败）；端点表直接消费这一份快照。
   const endpoints = intel?.endpoints ?? [];
@@ -955,53 +850,102 @@ export function MappingView({ sessions, activeId, onSelect }: {
       .includes(needle);
   });
 
+  const downloadCsv = () => {
+    if (!intel) return;
+    saveBlob(`asset-map-${activeId.slice(0, 8)}.csv`,
+      new Blob([exportMappingCsv(intel)], { type: "text/csv;charset=utf-8" }));
+  };
+  const downloadJson = () => {
+    if (!intel) return;
+    saveBlob(`asset-map-${activeId.slice(0, 8)}.json`,
+      new Blob([buildMappingJson(intel)], { type: "application/json" }));
+  };
+  const portSlices = portDist.map((d, index) => ({
+    label: d.key, value: d.count, color: DIST_PALETTE[index % DIST_PALETTE.length],
+  }));
+  const serviceSlices = serviceDist.map((d, index) => ({
+    label: d.key, value: d.count, color: DIST_PALETTE[index % DIST_PALETTE.length],
+  }));
+
   return (
     <>
       <ViewHeader
-        title="资产测绘" sub="ASSET MAPPING / 测绘发现的关系拓扑"
+        title="资产测绘" sub="ASSET MAPPING / 主机画像 · 交互拓扑 · 端口分布"
       />
       <div className="intel-layout">
       <SessionListPanel sessions={sessions} activeId={activeId} onSelect={onSelect} />
       <div className="intel-content">
-            {!activeId ? <EmptyHint text="选择一个任务查看资产拓扑" /> : !intel ? (
+            {!activeId ? <EmptyHint text="选择一个任务查看资产测绘" /> : !intel ? (
         <EmptyHint text={loading ? "加载中…" : "该任务暂无测绘数据"} />
-      ) : !graph && !endpoints.length && !observers.length ? (
+      ) : !assets.length && !endpoints.length && !observers.length ? (
         <EmptyHint text="暂无测绘资产（先在控制台执行测绘/侦察，或接入外部测绘引擎）" />
       ) : (
         <>
-          {graph && (
+          <div className="dash-stats">
+            <article className="dash-stat"><Network size={16} /><b>{hosts.length}</b><span>主机</span></article>
+            <article className="dash-stat"><Database size={16} /><b>{assets.length}</b><span>开放端口</span></article>
+            <article className="dash-stat"><Globe size={16} /><b>{endpoints.length}</b><span>Web 端点</span></article>
+            <article className="dash-stat"><Radar size={16} /><b>{observers.length}</b><span>观测对象</span></article>
+          </div>
+          {assets.length ? <AssetTopology intel={intel} onSelect={setSelected} /> : null}
+          {portSlices.length ? (
+            <div className="map-dist-grid">
+              <section className="dash-card">
+                <header>端口分布 <span className="dash-note">开放资产最多的端口 TOP {portSlices.length}</span></header>
+                <div className="dash-donut-wrap">
+                  <Donut data={portSlices} />
+                  <ul>
+                    {portSlices.map((slice) => (
+                      <li key={slice.label}>
+                        <i style={{ background: slice.color }} />
+                        {slice.label}: <b>{slice.value}</b>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </section>
+              <section className="dash-card">
+                <header>服务分布 <span className="dash-note">按服务指纹聚合 TOP {serviceSlices.length}</span></header>
+                <div className="dash-donut-wrap">
+                  <Donut data={serviceSlices} />
+                  <ul>
+                    {serviceSlices.map((slice) => (
+                      <li key={slice.label}>
+                        <i style={{ background: slice.color }} />
+                        {slice.label}: <b>{slice.value}</b>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </section>
+            </div>
+          ) : null}
+          {assets.length ? (
             <>
-                    <div className="map-toolbar">
-            <select value={layout} onChange={(e) => setLayout(e.target.value as typeof layout)}>
-              <option value="grouped">成组思维导图</option>
-              <option value="tree">层次分组</option>
-            </select>
-            <span className="chip">布局适应画布 · 节点 {graph.nodes.length}</span>
-          </div>
-          <div className="graph-canvas tall">
-            <svg viewBox={`0 0 ${graph.width} ${graph.height}`} className="graph-svg">
-              {graph.edges.map((edge, index) => {
-                const from = graph.nodes.find((n) => n.id === edge.from);
-                const to = graph.nodes.find((n) => n.id === edge.to);
-                if (!from || !to) return null;
-                const x1 = from.x + 130, y1 = from.y;
-                const x2 = to.x - 6, y2 = to.y;
-                return <path key={index}
-                  d={`M ${x1} ${y1} C ${x1 + 80} ${y1}, ${x2 - 80} ${y2}, ${x2} ${y2}`}
-                  fill="none" stroke={edge.color} strokeWidth={1.6} opacity={0.8} />;
-              })}
-              {graph.nodes.map((node) => (
-                <g key={node.id} transform={`translate(${node.x}, ${node.y - 24})`}
-                  className={`graph-node ${node.kind}`}>
-                  <rect width={190} height={48} rx={7} />
-                  <text x={12} y={21}>{node.label.slice(0, 26)}</text>
-                  <text x={12} y={38} className="node-sub">{node.sub.slice(0, 30)}</text>
-                </g>
-              ))}
-            </svg>
-          </div>
+              <div className="map-toolbar">
+                <button type="button"
+                  className={`chip ${hostView === "cards" ? "selected" : ""}`}
+                  onClick={() => setHostView("cards")}>卡片</button>
+                <button type="button"
+                  className={`chip ${hostView === "table" ? "selected" : ""}`}
+                  onClick={() => setHostView("table")}>表格</button>
+                <span className="chip">主机 {hosts.length}</span>
+                <span className="flex-spacer" />
+                <button type="button" className="quiet-button" onClick={downloadCsv}>
+                  导出资产 CSV
+                </button>
+                <button type="button" className="quiet-button" onClick={downloadJson}>
+                  导出 JSON 全量
+                </button>
+                {activeSession?.is_live ? <span className="chip">运行中 · 实时更新</span> : null}
+              </div>
+              <HostCards
+                hosts={hosts}
+                view={hostView}
+                onSelect={(host) => setSelected(resolveHostDetail(intel, host))}
+              />
             </>
-          )}
+          ) : null}
           {endpoints.length ? (
             <section className="dash-card dash-wide">
               <header>端点（{visibleEndpoints.length}/{endpoints.length}）</header>
@@ -1088,6 +1032,7 @@ export function MappingView({ sessions, activeId, onSelect }: {
       )}
       </div>
       </div>
+      <AssetDetailDialog detail={selected} onClose={() => setSelected(null)} />
     </>
   );
 }
@@ -1200,53 +1145,23 @@ export function C2View({ sessions, activeId, onSelect }: {
           ) : (
             <>
               <section className="dash-card dash-wide">
-                <header>授权状态（创建任务时授予）</header>
-                <div className="dash-stats">
-                  <article className="dash-stat">
-                    <RadioTower size={16} />
-                    <b>{view?.approved ? "已授权" : "未授权"}</b>
-                    <span>C2 通道</span>
-                  </article>
-                  <article className="dash-stat">
-                    <Target size={16} />
-                    <b>{jobs.length}</b>
-                    <span>监听作业</span>
-                  </article>
-                  <article className="dash-stat">
-                    <Crosshair size={16} />
-                    <b>{c2sessions.length}</b>
-                    <span>活动会话</span>
-                  </article>
-                  <article className="dash-stat">
-                    <Radar size={16} />
-                    <b>{implemented.length}</b>
-                    <span>已实施 C2</span>
-                  </article>
-                </div>
-                <p className="mini muted">
-                  {view?.approved
-                    ? "C2 授权已在创建任务时授予，Agent 的 c2 动作不需要再逐会话确认。"
-                    : blockedReason}
-                  {view?.approval_decision ? ` ${view.approval_decision}` : ""}
-                  {view?.approval_resolved_at ? `（${view.approval_resolved_at.slice(0, 19).replace("T", " ")}）` : ""}
-                </p>
-                <div className="map-toolbar">
-                  <button type="button" className="quiet-button" disabled={loading}
-                    onClick={() => setTick((value) => value + 1)}>
-                    {loading ? "刷新中…" : "刷新状态"}
-                  </button>
-                  {activeSession?.is_live ? <span className="chip">任务运行中</span> : null}
-                  {fastMode ? <span className="chip">快速模式 · Captain</span> : null}
-                </div>
-                {notice ? <p className="mini">{notice}</p> : null}
-              </section>
-
-              <section className="dash-card dash-wide">
-                <header>已实施 C2（{implemented.length}）</header>
+                <header>
+                  已实施 C2（{implemented.length}）
+                  <span className="card-actions tl-view-toggle">
+                    <button type="button" className="quiet-button" disabled={loading}
+                      onClick={() => setTick((value) => value + 1)}>
+                      {loading ? "刷新中…" : "刷新状态"}
+                    </button>
+                    {activeSession?.is_live ? <span className="chip">任务运行中</span> : null}
+                    {fastMode ? <span className="chip">快速模式 · Captain</span> : null}
+                  </span>
+                </header>
                 <p className="mini muted">
                   只显示本任务实际执行过的 C2 目标（监听器 / 会话）。
                   WebShell 线索、未执行的候选不在此显示；需要新目标请在控制台对话中让 Agent 通过 c2 工具实施。
+                  {blockedReason ? ` ${blockedReason}` : ""}
                 </p>
+                {notice ? <p className="mini">{notice}</p> : null}
                 {implemented.length ? (
                   <div className="superadmin-table-wrap">
                     <table className="superadmin-table">
@@ -1259,14 +1174,19 @@ export function C2View({ sessions, activeId, onSelect }: {
                             <td className="ellip" title={item.target}>{item.target || "—"}</td>
                             <td>{item.kind === "listener" ? "监听器" : "会话"}</td>
                             <td>{IMPLEMENTED_STATUS_LABELS[item.status] || item.status}</td>
-                            <td><code>{item.last_action}</code>{item.command ? ` · ${item.command}` : ""}</td>
+                            <td><code>{item.last_action}</code>{item.command
+                              ? <> · <code>{item.command}</code></> : null}</td>
                             <td className="ellip">
                               {item.session_id ? `session ${item.session_id}` : `job ${item.job_id}`}
                             </td>
-                            <td>{item.host ? (item.in_scope ? "范围内" : "范围外") : "—"}</td>
+                            <td>{item.kind === "listener" ? "本机"
+                              : item.in_scope ? "范围内" : "范围外"}</td>
                             <td>
                               <button type="button" className="quiet-button"
-                                disabled={!!blockedReason || sending || !item.host || !item.in_scope}
+                                disabled={!!blockedReason || sending || !item.host
+                                  // 监听器目标是攻击方 LHOST（本机），不属于目标范围口径，
+                                  // 动作层自有 LHOST 白名单兜底；会话仍按授权范围校验。
+                                  || (item.kind !== "listener" && !item.in_scope)}
                                 onClick={() => void launchControl(item)}>
                                 再次控制
                               </button>
