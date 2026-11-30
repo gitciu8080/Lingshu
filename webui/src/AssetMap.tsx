@@ -6,7 +6,8 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Home, Minus, Plus, RotateCcw, X } from "lucide-react";
+import { Home, X } from "lucide-react";
+import { useSvgZoomPan, ZoomControls } from "./ZoomPan";
 
 /* ── 结构化输入类型（与 IntelViews.SessionIntel 结构兼容，解耦避免循环依赖） ── */
 
@@ -303,23 +304,12 @@ const NODE_W = 200;
 const NODE_H = 48;
 const HOST_STEP = 52;
 const GRAPH_W = 840;
-const K_MIN = 0.4;
-const K_MAX = 4;
-
-type View = { k: number; x: number; y: number };
 
 export function AssetTopology({ intel, onSelect }: {
   intel: AssetIntelInput;
   onSelect: (detail: AssetDetail) => void;
 }) {
   const tree = useMemo(() => toTopology(intel), [intel]);
-  const [view, setView] = useState<View>({ k: 1, x: 0, y: 0 });
-  const svgRef = useRef<SVGSVGElement>(null);
-  const dragRef = useRef<{
-    pointerId: number; downX: number; downY: number;
-    originX: number; originY: number;
-    startVbX: number; startVbY: number; moved: boolean;
-  } | null>(null);
 
   // 布局：目标 → 分组 → 主机（与威胁导图同款三列布局）；viewBox 高度随数据变化
   const layout = useMemo(() => {
@@ -362,118 +352,23 @@ export function AssetTopology({ intel, onSelect }: {
     };
   }, [tree]);
 
-  const vbHRef = useRef(layout.height);
-  vbHRef.current = layout.height;
-
-  // clientX/Y → viewBox 坐标（meet 模式有 letterbox，需按缩放与偏移换算）
-  const svgPoint = (event: { clientX: number; clientY: number }) => {
-    const svg = svgRef.current;
-    if (!svg) return null;
-    const rect = svg.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
-    const vbH = vbHRef.current;
-    const scale = Math.min(rect.width / GRAPH_W, rect.height / vbH);
-    const offsetX = (rect.width - GRAPH_W * scale) / 2;
-    const offsetY = (rect.height - vbH * scale) / 2;
-    return {
-      x: (event.clientX - rect.left - offsetX) / scale,
-      y: (event.clientY - rect.top - offsetY) / scale,
-      scale,
-    };
-  };
-
-  // React 的 onWheel 挂在根节点且为 passive，preventDefault 无效——原生监听
-  useEffect(() => {
-    const svg = svgRef.current;
-    if (!svg) return;
-    const onWheel = (event: WheelEvent) => {
-      event.preventDefault();
-      const point = svgPoint(event);
-      if (!point) return;
-      setView((current) => {
-        const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
-        const k = Math.min(K_MAX, Math.max(K_MIN, current.k * factor));
-        const ratio = k / current.k;
-        return {
-          k,
-          x: point.x - (point.x - current.x) * ratio,
-          y: point.y - (point.y - current.y) * ratio,
-        };
-      });
-    };
-    svg.addEventListener("wheel", onWheel, { passive: false });
-    return () => svg.removeEventListener("wheel", onWheel);
-  }, []);
-
-  const zoomAt = (factor: number) => {
-    setView((current) => {
-      const k = Math.min(K_MAX, Math.max(K_MIN, current.k * factor));
-      const ratio = k / current.k;
-      const centerX = GRAPH_W / 2;
-      const centerY = vbHRef.current / 2;
-      return {
-        k,
-        x: centerX - (centerX - current.x) * ratio,
-        y: centerY - (centerY - current.y) * ratio,
-      };
-    });
-  };
-  const reset = () => setView({ k: 1, x: 0, y: 0 });
-
-  const onPointerDown = (event: React.PointerEvent<SVGSVGElement>) => {
-    const point = svgPoint(event);
-    dragRef.current = {
-      pointerId: event.pointerId,
-      downX: event.clientX, downY: event.clientY,
-      originX: view.x, originY: view.y,
-      startVbX: point?.x ?? 0, startVbY: point?.y ?? 0,
-      moved: false,
-    };
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch { /* 指针可能已释放；拖拽状态仍可用 */ }
-  };
-  const onPointerMove = (event: React.PointerEvent<SVGSVGElement>) => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    const dx = event.clientX - drag.downX;
-    const dy = event.clientY - drag.downY;
-    if (Math.abs(dx) + Math.abs(dy) > 5) drag.moved = true;
-    if (!drag.moved) return;
-    const point = svgPoint(event);
-    if (!point) return;
-    // 平移量 = 指针在 viewBox 里的位移（同一参考系，与缩放系数无关）
-    setView((current) => ({
-      ...current,
-      x: drag.originX + (point.x - drag.startVbX),
-      y: drag.originY + (point.y - drag.startVbY),
-    }));
-  };
-  const endDrag = () => {
-    // click 在 pointerup 之后触发，延迟清理让节点点击能读到 moved 状态
-    window.setTimeout(() => { dragRef.current = null; }, 0);
-  };
+  const { svgRef, view, handlers, zoomAt, reset, dragMoved, transform } = useSvgZoomPan({
+    width: GRAPH_W,
+    height: layout.height,
+  });
 
   return (
     <section className="dash-card dash-wide">
       <header>资产拓扑 <span className="dash-note">滚轮缩放 · 拖拽平移 · 点击节点查看主机画像（分组按网段/域名聚合）</span></header>
       <div className="graph-canvas topo-canvas">
-        <div className="topo-controls">
-          <button type="button" title="放大" onClick={() => zoomAt(1.2)}><Plus size={13} /></button>
-          <button type="button" title="缩小" onClick={() => zoomAt(1 / 1.2)}><Minus size={13} /></button>
-          <button type="button" title="重置视图" onClick={reset}><RotateCcw size={13} /></button>
-          <span className="topo-zoom">{Math.round(view.k * 100)}%</span>
-        </div>
+        <ZoomControls k={view.k} zoomAt={zoomAt} reset={reset} />
         <svg
           ref={svgRef}
           viewBox={`0 0 ${GRAPH_W} ${layout.height}`}
           className="graph-svg topo-svg"
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={endDrag}
-          onPointerCancel={endDrag}
+          {...handlers}
         >
-          <g transform={`translate(${view.x},${view.y}) scale(${view.k})`}>
+          <g transform={transform}>
             {layout.edges.map((edge, index) => {
               const x1 = edge.from.x + NODE_W, y1 = edge.from.y;
               const x2 = edge.to.x - 6, y2 = edge.to.y;
@@ -486,7 +381,7 @@ export function AssetTopology({ intel, onSelect }: {
                 transform={`translate(${entry.x}, ${entry.y - NODE_H / 2})`}
                 className={`graph-node ${entry.node.type} ${entry.node.type !== "root" ? "clickable" : ""}`}
                 onClick={() => {
-                  if (dragRef.current?.moved) return;
+                  if (dragMoved()) return;
                   if (entry.node.type === "host" && entry.node.host) {
                     onSelect(resolveHostDetail(intel, entry.node.host));
                   } else if (entry.node.type === "group" || entry.node.type === "more") {

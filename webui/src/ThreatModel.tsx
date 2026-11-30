@@ -9,6 +9,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ChevronDown, ChevronRight, FileText, X } from "lucide-react";
+import { useSvgZoomPan, ZoomControls } from "./ZoomPan";
 
 /* ── 结构化输入类型（与 IntelViews.SessionIntel 结构兼容，解耦避免循环依赖） ── */
 
@@ -741,11 +742,24 @@ export function ThreatGraphPanel({ root, onSelect }: {
     return { nodes: [rootNode, ...groupNodes, ...nodes], edges, width: 840, height };
   }, [root]);
 
+  // 与资产拓扑同款交互：滚轮以光标为锚点缩放、拖拽平移、工具条重置
+  const { svgRef, view, handlers, zoomAt, reset, dragMoved, transform } = useSvgZoomPan({
+    width: layout.width,
+    height: layout.height,
+  });
+
   return (
     <section className="dash-card dash-wide">
-      <header>威胁模型思维导图 <span className="dash-note">目标 → 访问路径 → 端点 / 漏洞 / 假设；点击节点查看详情（每组最多 8 项，全部内容请切树列表）</span></header>
-      <div className="graph-canvas">
-        <svg viewBox={`0 0 ${layout.width} ${layout.height}`} className="graph-svg">
+      <header>威胁模型思维导图 <span className="dash-note">滚轮缩放 · 拖拽平移 · 点击节点查看详情（每组最多 8 项，全部内容请切树列表）</span></header>
+      <div className="graph-canvas threat-graph-canvas">
+        <ZoomControls k={view.k} zoomAt={zoomAt} reset={reset} />
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${layout.width} ${layout.height}`}
+          className="graph-svg topo-svg"
+          {...handlers}
+        >
+          <g transform={transform}>
           {layout.edges.map((edge, index) => {
             const x1 = edge.from.x + 200, y1 = edge.from.y;
             const x2 = edge.to.x - 6, y2 = edge.to.y;
@@ -758,7 +772,11 @@ export function ThreatGraphPanel({ root, onSelect }: {
               <g key={entry.node.id}
                 transform={`translate(${entry.x}, ${entry.y - 24})`}
                 className={`graph-node ${entry.node.type} ${entry.node.detail ? "clickable" : ""}`}
-                onClick={() => entry.node.detail && onSelect(entry.node)}>
+                onClick={() => {
+                  // 拖拽过程中不触发节点点击（与资产拓扑一致）
+                  if (dragMoved()) return;
+                  if (entry.node.detail) onSelect(entry.node);
+                }}>
                 <title>{`${entry.node.label}${entry.node.sub ? ` — ${entry.node.sub}` : ""}`}</title>
                 <rect width={200} height={48} rx={7} />
                 <text x={12} y={21}>{entry.node.label.slice(0, 24)}</text>
@@ -768,6 +786,7 @@ export function ThreatGraphPanel({ root, onSelect }: {
               </g>
             );
           })}
+          </g>
         </svg>
       </div>
     </section>

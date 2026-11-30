@@ -1227,3 +1227,6 @@ html{font-size:16px}body,button,input,textarea,select{font-family:Inter,-apple-s
   /* 移动端只保留目标/任务两格（原先审批与模型也在第 3 格之后被隐藏） */
   .mission-strip{grid-template-columns:1fr 1fr}
 }
+
+/* 威胁导图：与资产拓扑一致的缩放/平移交互（transform 承载位移，画布裁剪溢出） */
+.threat-graph-canvas{position:relative;overflow:hidden;height:560px}
