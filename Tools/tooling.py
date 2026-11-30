@@ -33,6 +33,10 @@ from agentscope.event import (
     ToolCallStartEvent,
     ToolCallDeltaEvent,
     ToolCallEndEvent,
+    ToolResultDataDeltaEvent,
+    ToolResultEndEvent,
+    ToolResultStartEvent,
+    ToolResultTextDeltaEvent,
 )
 from agentscope.message import Msg, TextBlock, ToolCallBlock, ToolResultState
 from agentscope.permission import PermissionBehavior, PermissionDecision
@@ -640,6 +644,119 @@ async def run_expert_reply_with_continuation(
     return text
 
 
+# 工具输出在线展示上限。完整输出仍在工作区产物里（shell 的
+# artifacts/<role>/tool-*/stdout.txt），这里只限制 SSE/DB 的体量。
+TOOL_RESULT_DISPLAY_MAX = 20_000
+
+
+class ToolResultAccumulator:
+    """按 tool_call_id 累积 AgentScope ToolResult 流事件。
+
+    AgentScope 2.x 的 ToolCallEndEvent 不携带工具输出，真正的结果走
+    ToolResultStart/TextDelta/DataDelta/End 事件。这里把文本增量攒成一份
+    可展示的快照：超长时保留头尾各一半（尾部通常有 returncode/stderr 和
+    scan 结论），中间以省略标记连接，同时记录原始总长度。
+    """
+
+    def __init__(self, max_chars: int = TOOL_RESULT_DISPLAY_MAX) -> None:
+        self.max_chars = max(0, int(max_chars))
+        self.head_limit = self.max_chars // 2
+        self.tail_limit = self.max_chars - self.head_limit
+        self._entries: dict[str, dict[str, Any]] = {}
+
+    def _entry(self, tool_call_id: str, tool_name: str = "") -> dict[str, Any]:
+        entry = self._entries.get(tool_call_id)
+        if entry is None:
+            entry = {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "head": [],
+                "head_chars": 0,
+                "tail": "",
+                "total_chars": 0,
+            }
+            self._entries[tool_call_id] = entry
+        elif tool_name and not entry["tool_name"]:
+            entry["tool_name"] = tool_name
+        return entry
+
+    def start(self, tool_call_id: str, tool_name: str = "") -> None:
+        if not tool_call_id:
+            return
+        # 同一个 tool_call_id 只会有一个 Start；重复时以最后一次为准。
+        self._entries.pop(tool_call_id, None)
+        self._entry(tool_call_id, tool_name)
+
+    def add_text(self, tool_call_id: str, delta: str) -> None:
+        if not tool_call_id or not delta:
+            return
+        entry = self._entry(tool_call_id)
+        entry["total_chars"] += len(delta)
+        head_room = self.head_limit - entry["head_chars"]
+        if head_room > 0:
+            head_chunk = delta[:head_room]
+            entry["head"].append(head_chunk)
+            entry["head_chars"] += len(head_chunk)
+            delta = delta[head_room:]
+        if delta and self.tail_limit > 0:
+            tail = entry["tail"] + delta
+            entry["tail"] = tail[-self.tail_limit:]
+
+    def payload(
+        self, tool_call_id: str, *, state: Any = "",
+    ) -> dict[str, Any] | None:
+        entry = self._entries.get(tool_call_id)
+        if entry is None:
+            return None
+        head = "".join(entry["head"])
+        tail = entry["tail"]
+        kept_chars = len(head) + len(tail)
+        total_chars = entry["total_chars"]
+        truncated = total_chars > kept_chars
+        output = head + tail
+        if truncated:
+            omitted = max(0, total_chars - kept_chars)
+            output = (
+                f"{head}\n\n……（中间 {omitted} 字符已省略，"
+                f"完整输出见任务产物）……\n\n{tail}"
+            )
+        return {
+            "tool_call_id": tool_call_id,
+            "tool_name": entry["tool_name"],
+            "output": output,
+            "output_chars": total_chars,
+            "omitted_chars": max(0, total_chars - kept_chars),
+            "truncated": truncated,
+            "state": str(getattr(state, "value", state) or ""),
+        }
+
+    def finish(self, tool_call_id: str, *, state: Any = "") -> dict[str, Any] | None:
+        """结束一个 tool_call，返回快照；即使没有文本也要留下状态事实。"""
+        if not tool_call_id:
+            return None
+        payload = self.payload(tool_call_id, state=state)
+        self._entries.pop(tool_call_id, None)
+        if payload is not None:
+            return payload
+        return {
+            "tool_call_id": tool_call_id,
+            "tool_name": "",
+            "output": "",
+            "output_chars": 0,
+            "truncated": False,
+            "state": str(getattr(state, "value", state) or ""),
+        }
+
+    def flush(self) -> list[dict[str, Any]]:
+        """流被中断时冲刷未结束的条目，避免半截输出丢失。"""
+        payloads = [
+            dict(self.payload(tool_call_id, state="interrupted") or {})
+            for tool_call_id in list(self._entries)
+        ]
+        self._entries.clear()
+        return [payload for payload in payloads if payload.get("tool_call_id")]
+
+
 async def stream_agent_reply(
     agent: Agent,
     inputs: Msg | list[Msg] | None = None,
@@ -668,6 +785,7 @@ async def stream_agent_reply(
         "thinking_chars": 0,
         "tool_calls_started": 0,
         "tool_calls_finished": 0,
+        "tool_results_finished": 0,
         "final_messages": 0,
     }
 
@@ -694,6 +812,8 @@ async def stream_agent_reply(
         # 空块（模型无实际内容）不发 start/end，避免 web 端出现空气泡。
         text_started = False
         thinking_started = False
+        # 工具结果：ToolCallEnd 没有 output，真正的内容在 ToolResult* 事件里。
+        tool_results = ToolResultAccumulator()
 
         def _finish_open_blocks(*, interrupted: bool = False) -> None:
             """终结已经展示的流式块，确保中断不会留下可被覆盖的临时消息。"""
@@ -812,10 +932,33 @@ async def stream_agent_reply(
                               else "content" if getattr(evt_or_msg, "content", None) is not None
                               else "none"
                           ))
+                elif isinstance(evt_or_msg, ToolResultStartEvent):
+                    tool_results.start(
+                        evt_or_msg.tool_call_id,
+                        getattr(evt_or_msg, "tool_call_name", ""),
+                    )
+                elif isinstance(evt_or_msg, ToolResultTextDeltaEvent):
+                    tool_results.add_text(
+                        evt_or_msg.tool_call_id, evt_or_msg.delta or "",
+                    )
+                elif isinstance(evt_or_msg, ToolResultDataDeltaEvent):
+                    # 图片/二进制结果不进文本输出；前端只提示“无文本结果”。
+                    continue
+                elif isinstance(evt_or_msg, ToolResultEndEvent):
+                    diagnostics["tool_results_finished"] += 1
+                    payload = tool_results.finish(
+                        evt_or_msg.tool_call_id, state=evt_or_msg.state,
+                    )
+                    if payload is not None:
+                        _emit("tool_result", agent=agent_name, **payload)
         finally:
             # 官方中断是 task.cancel()。无论取消落在哪个 await 点，都先把已
             # 展示的部分内容固化为 end 事件，避免 UI/DB 只剩悬挂快照。
             _finish_open_blocks(interrupted=asyncio.current_task().cancelling() > 0)
+            # 未收到 ToolResultEnd 的条目（中断/异常）也要把已累积的输出发给
+            # 前端，否则控制台只看到工具参数、看不到已经打印的结果。
+            for payload in tool_results.flush():
+                _emit("tool_result", agent=agent_name, **payload)
 
     # 官方中断机制要求 cancel 直接承载 reply_stream 的 task。
     parent_task = asyncio.current_task()
@@ -1164,6 +1307,36 @@ def _validate_scoped_command(
         raise PermissionError(message)
 
 
+async def _judge_before_exec(
+    command: str,
+    *,
+    tool_name: str,
+    workdir: str,
+    judge: Any | None,
+) -> None:
+    """灰区裁决：静态校验已通过、子进程未创建时调用；deny 直接抛 PermissionError。
+
+    裁决器内部只看 (tool, command, cwd)，不带对话历史（判官输入收窄是反注入边界）。
+    未命中灰区规则时零 LLM 开销；模型不可用则放行（静态闸门仍然生效）。
+    """
+    if judge is None:
+        return
+    try:
+        verdict = await judge.review(command, tool_name=tool_name, cwd=workdir)
+    except Exception as exc:  # noqa: BLE001 — 裁决器自身异常按 fail-closed 处理
+        raise PermissionError(
+            f"灰区命令裁决失败（{type(exc).__name__}: {exc}），已按最保守策略拒绝。"
+            "如确需执行，请请求人工审批。"
+        ) from exc
+    if getattr(verdict, "denied", False):
+        rule = getattr(verdict, "rule", "") or "gray_zone"
+        reason = getattr(verdict, "reason", "") or "裁决层拒绝"
+        raise PermissionError(
+            f"灰区命令被裁决层拒绝（{rule}）：{reason}。"
+            "请改用更温和的等价命令，或调用 request_exploitation_approval 请求人工审批。"
+        )
+
+
 async def _run_scoped_command(
     command: str,
     *,
@@ -1177,6 +1350,7 @@ async def _run_scoped_command(
     seq: int = 1,
     tool_name: str = "scoped_shell",
     command_index: int | None = None,
+    judge: Any | None = None,
 ) -> str:
     """执行单条受范围约束的命令 — scoped_shell 与 parallel_scoped_shell 共用执行体。
 
@@ -1192,8 +1366,10 @@ async def _run_scoped_command(
         seq: artifacts 目录序号（tool-{seq:04d}）。
         tool_name: manifest 中记录的工具名（并行工具传 parallel_scoped_shell）。
         command_index: 并行工具的子命令序号；非 None 时写入 manifest 供审计。
+        judge: 灰区裁决器（Tools/judge.ShellJudge）；None 表示不接裁决层。
     """
     _validate_scoped_command(command, target, registry)
+    await _judge_before_exec(command, tool_name=tool_name, workdir=workdir, judge=judge)
     started_at = datetime.now(timezone.utc).astimezone().isoformat()
 
     # ── v2 模式：准备 artifacts 目录 ──
@@ -1377,6 +1553,7 @@ def create_scoped_shell_tool(
     artifact_root: str | Path | None = None,
     return_tail: int = 4000,
     read_only: bool = False,
+    judge: Any | None = None,
 ) -> AllowedFunctionTool:
     """创建仅允许触达指定目标的 Shell 工具。
 
@@ -1394,6 +1571,7 @@ def create_scoped_shell_tool(
         return_tail: v2 模式下返回值携带的尾部字节数。
         read_only: 只读模式（快速模式指挥官用）：整条命令（含管道每段）
             必须命中白名单命令，禁止重定向；执行类操作应派专家 Agent。
+        judge: 灰区裁决器（Tools/judge.ShellJudge）；None 表示不接裁决层。
     """
     workdir = str(Path(cwd).resolve())
     artifacts_root = Path(artifact_root).resolve() if artifact_root is not None else None
@@ -1422,6 +1600,7 @@ def create_scoped_shell_tool(
                 artifacts_root=artifacts_root,
                 return_tail=return_tail,
                 seq=next(seq_counter),
+                judge=judge,
             )
         except PermissionError as exc:
             hint = breaker.record(str(exc))
@@ -1494,6 +1673,7 @@ def create_parallel_scoped_shell_tool(
     artifact_root: str | Path | None = None,
     return_tail: int = 4000,
     max_commands: int = 8,
+    judge: Any | None = None,
 ) -> AllowedFunctionTool:
     """创建可并行执行多条只读命令的受限 Shell 工具。
 
@@ -1533,6 +1713,13 @@ def create_parallel_scoped_shell_tool(
             except PermissionError as exc:
                 hint = breaker.record(str(exc))
                 raise PermissionError(f"{exc}{hint}") from None
+        # 灰区裁决同样整批预判：任一 deny 则整批拒绝（与静态校验语义一致，
+        # 避免"部分命令已执行、部分被拒"的半成品状态）。
+        if judge is not None:
+            for cmd in commands:
+                await _judge_before_exec(
+                    cmd, tool_name="parallel_scoped_shell", workdir=workdir, judge=judge,
+                )
         # 单条超时不高于工具级超时，避免一条慢命令把整体拖到工具超时
         effective_timeout = per_command_timeout if per_command_timeout > 0 else timeout
         per_timeout = min(int(effective_timeout), int(timeout))

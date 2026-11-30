@@ -21,6 +21,9 @@ PERSIST_EVENT_TYPES = frozenset({
     # 工具结果尾部摘要（498e11b4 复盘）：tool_call_end 的 output 恒为空串，
     # 失败排障只能依赖快照；补此事件把结果尾部 300 字符落库供检索。
     "tool_result_summary",
+    # 工具结果正文（AgentScope ToolResult* 流事件，≤20k 字符）。控制台按
+    # tool_call_id 合并展示，并在刷新后从 session_messages 回放。
+    "tool_result",
 })
 
 SYSTEM_ROLE_EVENTS = frozenset({
@@ -101,7 +104,7 @@ def message_operation(
     elif event_type in {
         "approval_required", "nss_submit", "slab_submit", "report_ready",
         "agent_reply_started", "agent_reply_finished", "agent_reply_error",
-        "agent_reply_cancelled", "tool_result_summary",
+        "agent_reply_cancelled", "tool_result_summary", "tool_result",
     }:
         content = json.dumps(payload, ensure_ascii=False)
     elif event_type == "approval_resolved":

@@ -39,6 +39,7 @@ def create_hunt_agent(
     state: Any = None,
     workspace_root: str | None = None,
     max_iters: int = 12,
+    judge: Any = None,
 ) -> Agent:
     """装配只读检索专家。
 
@@ -98,6 +99,7 @@ def create_hunt_agent(
             role="hunt",
             artifact_root=artifact_root,
             read_only=True,
+            judge=judge,
         ),
         *create_tool_catalog_tools("triage", categories={"forensics"}),
     ]

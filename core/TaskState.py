@@ -378,6 +378,8 @@ class MissionState:
     plan: str = ""
     findings: list[dict[str, Any]] = field(default_factory=list)
     attack_chain: list[dict[str, Any]] = field(default_factory=list)
+    # 灰区裁决层的判决记录（Tools/judge.ShellJudge 收尾时写入，有界 100 条）
+    judge_decisions: list[dict[str, Any]] = field(default_factory=list)
     flag: str | None = None
     success: bool | None = None
     summary: str = ""
@@ -597,16 +599,36 @@ class MissionState:
         if self.phase not in {Phase.FAILED, Phase.COMPLETED}:
             self.transition(Phase.FAILED, reason)
 
-    def add_finding(self, source: str, report: str, *, evidence_id: str = "") -> None:
+    def add_finding(
+        self,
+        source: str,
+        report: str,
+        *,
+        evidence_id: str = "",
+        endpoint_ids: list[str] | None = None,
+        asset_ids: list[str] | None = None,
+        attempt_id: str = "",
+        anchor_source: str = "",
+    ) -> None:
         # O8 瘦身：全文已在 evidence_records（summary 4000 上限），findings
         # 只留 2000 摘要——长任务 mission JSON 曾因三份全文线性膨胀。
         # evidence_id 用于把发现关联回证据与验证状态（旧记录无此字段）。
+        # 锚点（2026-11-30）：endpoint_ids/asset_ids 由写入方在同一份报告抽取
+        # 端点后直接给出，替代前端按时间窗猜测归属；空值不写键，旧任务零迁移。
         entry: dict[str, Any] = {
             "timestamp": _now(), "source": source,
             "report": str(report)[:2000],
         }
         if evidence_id:
             entry["evidence_id"] = str(evidence_id)
+        if endpoint_ids:
+            entry["endpoint_ids"] = [str(item) for item in endpoint_ids if item]
+        if asset_ids:
+            entry["asset_ids"] = [str(item) for item in asset_ids if item]
+        if attempt_id:
+            entry["attempt_id"] = str(attempt_id)
+        if anchor_source:
+            entry["anchor_source"] = str(anchor_source)
         self.findings.append(entry)
         self.record(
             "Orchestrator", "finding_added", source=source,
@@ -621,6 +643,10 @@ class MissionState:
         cve: str = "",
         *,
         evidence_id: str = "",
+        endpoint_ids: list[str] | None = None,
+        asset_ids: list[str] | None = None,
+        attempt_id: str = "",
+        anchor_source: str = "",
     ) -> None:
         step: dict[str, Any] = {
             "timestamp": _now(),
@@ -634,6 +660,16 @@ class MissionState:
             step["cve"] = cve
         if evidence_id:
             step["evidence_id"] = str(evidence_id)
+        # 精确锚点：本步报告抽出的端点/资产 id（威胁建模据此直接挂载，
+        # 不再用启发式猜归属）。空值不写键 → 旧 mission JSON 无需迁移。
+        if endpoint_ids:
+            step["endpoint_ids"] = [str(item) for item in endpoint_ids if item]
+        if asset_ids:
+            step["asset_ids"] = [str(item) for item in asset_ids if item]
+        if attempt_id:
+            step["attempt_id"] = str(attempt_id)
+        if anchor_source:
+            step["anchor_source"] = str(anchor_source)
         self.attack_chain.append(step)
         self.record("Orchestrator", "attack_step_added", objective=objective)
 

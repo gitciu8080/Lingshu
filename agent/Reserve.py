@@ -199,6 +199,7 @@ async def create_reverse_agent(
     mission=None,
     store=None,
     analysis_lock=None,
+    judge=None,
 ) -> Agent:
     async def analysis(service_info: str) -> str:
         """委托 Analysis 专家研判真实证据。
@@ -494,7 +495,7 @@ async def create_reverse_agent(
     tools = [
             AllowedFunctionTool(analysis, is_read_only=True),
             create_intelpwn_tool(timeout),
-            create_scoped_shell_tool(target, command_cwd, timeout, registry=scope_registry, role="reserve", artifact_root=artifact_root),
+            create_scoped_shell_tool(target, command_cwd, timeout, registry=scope_registry, role="reserve", artifact_root=artifact_root, judge=judge),
             AllowedFunctionTool(ida_open_binary, is_read_only=True),
             *exposed_ida_tools,
             *exposed_gdb_tools,

@@ -38,6 +38,7 @@ def create_detect_agent(
     state: Any = None,
     workspace_root: str | None = None,
     max_iters: int = 12,
+    judge: Any = None,
 ) -> Agent:
     """装配检测工程师。
 
@@ -110,6 +111,7 @@ def create_detect_agent(
             role="detect",
             artifact_root=artifact_root,
             read_only=True,
+            judge=judge,
         ),
         *create_tool_catalog_tools("triage", categories={"forensics"}),
     ]

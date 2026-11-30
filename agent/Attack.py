@@ -305,6 +305,7 @@ async def create_attack_agent(
     mission=None,
     store=None,
     analysis_lock=None,
+    judge=None,
 ) -> Agent:
     """创建 Attack Agent。
 
@@ -439,8 +440,8 @@ async def create_attack_agent(
 
     tools = [
             AllowedFunctionTool(analysis, is_read_only=True),
-            create_scoped_shell_tool(target, command_cwd, timeout, registry=scope_registry, role="attack", artifact_root=artifact_root),
-            create_parallel_scoped_shell_tool(target, command_cwd, timeout, registry=scope_registry, role="attack", artifact_root=artifact_root),
+            create_scoped_shell_tool(target, command_cwd, timeout, registry=scope_registry, role="attack", artifact_root=artifact_root, judge=judge),
+            create_parallel_scoped_shell_tool(target, command_cwd, timeout, registry=scope_registry, role="attack", artifact_root=artifact_root, judge=judge),
             *antsword_tools,
             *create_tool_catalog_tools("attack", categories=catalog_categories),
         ]

@@ -16,6 +16,9 @@ from core.workspace_service import WorkspaceService
 # artifacts 根下允许下载的顶层目录（角色产物）；input/ 由上传接口管理
 _ALLOWED_ARTIFACT_ROOTS = ("artifacts", "input", "reports", "mission", "data", "skills")
 
+# 文本预览上限：工具 stdout 动辄几百 KB，Web 端只读前 200KB，其余提示下载。
+TEXT_PREVIEW_MAX_BYTES = 200_000
+
 
 def workspace_summary(
     svc: WorkspaceService,
@@ -101,6 +104,43 @@ def list_artifacts(
                 },
             )
     return items
+
+
+def read_artifact_text(
+    svc: WorkspaceService,
+    user_id: int | None,
+    session_id: str,
+    rel_path: str,
+    *,
+    max_bytes: int = TEXT_PREVIEW_MAX_BYTES,
+) -> dict[str, Any]:
+    """读取产物前 N 字节，供 Web 端在线预览工具输出。
+
+    - 路径仍走 ``resolve_artifact_path``（工作区 containment）；
+    - 含 NUL 字节判定二进制，返回 ``binary=True`` 由接口层转 415；
+    - 非 UTF-8 用 ``errors="replace"``，不因编码问题拒绝预览；
+    - ``truncated`` 表示文件还有后续内容，完整文件仍可下载。
+    """
+    target = resolve_artifact_path(svc, user_id, session_id, rel_path)
+    size = target.stat().st_size
+    limit = max(1, min(int(max_bytes), TEXT_PREVIEW_MAX_BYTES))
+    with target.open("rb") as handle:
+        data = handle.read(limit)
+    if b"\x00" in data:
+        return {
+            "path": rel_path,
+            "size": size,
+            "text": "",
+            "truncated": False,
+            "binary": True,
+        }
+    return {
+        "path": rel_path,
+        "size": size,
+        "text": data.decode("utf-8", errors="replace"),
+        "truncated": size > len(data),
+        "binary": False,
+    }
 
 
 def resolve_artifact_path(

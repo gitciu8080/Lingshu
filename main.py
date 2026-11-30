@@ -556,7 +556,7 @@ def _commit_recon_reclassification(
         evidence_id=evidence.id,
         reason=result.reason,
     )
-    mission.add_finding("Recon", report)  # 旧结构继续双写
+    mission.add_finding("Recon", report, evidence_id=evidence.id)  # 旧结构继续双写
     return final_decision, result, evidence
 
 
@@ -1809,6 +1809,42 @@ def _bind_endpoint_events(
     )
 
 
+def _prior_recon_hint(
+    runtime: Any,
+    user_id: int | None,
+    mission: MissionState,
+) -> str:
+    """跨任务资产索引：同目标历史侦察摘要（关闭/无记录/异常一律降级空串）。"""
+    if not getattr(runtime, "cross_mission_index", False):
+        return ""
+    try:
+        from core.asset_index import prior_context
+
+        host = str((mission.target_spec or {}).get("host") or mission.target or "")
+        return prior_context(int(user_id or 0), host)
+    except Exception:  # noqa: BLE001 — 索引是增强能力，失败不阻断规划
+        return ""
+
+
+def _flush_judge_decisions(mission: MissionState, judge: Any) -> None:
+    """把灰区裁决判决缓冲写入 mission JSON（有界，失败静默）。
+
+    判决只用于审计与前端展示（后续可加 UI 面板）；不参与任何状态判定。
+    """
+    if judge is None:
+        return
+    try:
+        decisions = judge.decisions()
+    except Exception:  # noqa: BLE001
+        return
+    if not decisions:
+        return
+    try:
+        mission.judge_decisions = decisions[-100:]
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def run_mission(
     target: str,
     goal: str,
@@ -1956,6 +1992,14 @@ async def run_mission(
     # RuntimeConfig 从环境变量读取（API Key、命令超时等）；Web 任务按
     # user_id 划定的模型池加载注册表覆盖（普通用户=自己的私有池）。
     runtime = RuntimeConfig.from_env(user_id=user_id)
+    # 灰区裁决层（三层闸门中间层）：一次任务一个实例；模型惰性构造，
+    # 未命中灰区规则时零 LLM 开销。LINGSHU_JUDGE_ENABLED=0 时返回 None。
+    try:
+        from Tools.judge import build_shell_judge
+
+        _shell_judge = build_shell_judge(runtime, user_id=user_id, session_id=session_id)
+    except Exception:  # noqa: BLE001 — 裁决器装配失败退化为不接裁决层
+        _shell_judge = None
     # Token 软预算未显式指定时沿用平台配置（LINGSHU_TOKEN_SOFT_BUDGET）
     if token_soft_budget <= 0:
         token_soft_budget = runtime.token_soft_budget
@@ -3135,6 +3179,7 @@ async def run_mission(
                 artifact_root=ws_root,
                 vision_model=vision_model,
                 vision_roots=vision_roots,
+                judge=_shell_judge,
                 include_intel=(
                     mission_mode in {"mlps", "authorized_pentest", "hybrid_taskbook"}
                     and any(
@@ -3163,6 +3208,7 @@ async def run_mission(
                     "primary": category_decision.primary,
                     "secondary": category_decision.secondary,
                 },
+                judge=_shell_judge,
             )
             recon = artifact_recon
             if declared_network_targets:
@@ -3176,6 +3222,7 @@ async def run_mission(
                     artifact_root=ws_root,
                     vision_model=vision_model,
                     vision_roots=vision_roots,
+                    judge=_shell_judge,
                     include_intel=(
                         mission_mode in {"mlps", "authorized_pentest", "hybrid_taskbook"}
                         and any(
@@ -3414,6 +3461,7 @@ async def run_mission(
                             artifact_root=ws_root,
                             vision_model=vision_model,
                             vision_roots=vision_roots,
+                            judge=_shell_judge,
                             include_intel=(
                                 mission_mode in {"mlps", "authorized_pentest", "hybrid_taskbook"}
                                 and any(
@@ -3486,6 +3534,17 @@ async def run_mission(
                     f"{experience_hint}\n"
                 )
                 mission_runtime.mission.record("Brain", "experience_injected", source="agentic_memory")
+            # 跨任务资产索引：同目标历史侦察可直接复用（只读注入，不并入台账）
+            prior_hint = _prior_recon_hint(runtime, user_id, mission_runtime.mission)
+            if prior_hint:
+                plan_prompt += (
+                    "\n## 历史侦察摘要（同一目标的历史任务，可直接复用已有结论，"
+                    "但须以当前任务证据复核；不要重复扫描已确认的端口/服务）\n"
+                    f"{prior_hint}\n"
+                )
+                mission_runtime.mission.record(
+                    "Brain", "prior_recon_injected", source="asset_index",
+                )
             plan_prompt += (
                 "\n你的任务：\n"
                 "基于上述事实制定可审计的阶段计划。\n"
@@ -3662,6 +3721,7 @@ async def run_mission(
                 mission=mission_runtime.mission,
                 store=mission_runtime.store,
                 analysis_lock=analysis_lock,
+                judge=_shell_judge,
             )
 
         # 常驻复用：已挂载的专家直接取回，不再重建 LazyAgent——物化过的
@@ -3770,6 +3830,7 @@ async def run_mission(
                 mission=mission_runtime.mission,
                 store=mission_runtime.store,
                 analysis_lock=analysis_lock,
+                judge=_shell_judge,
             )
 
         _reused_reserve = (
@@ -3807,6 +3868,7 @@ async def run_mission(
                         if use_v2_workspace else None
                     ),
                     workspace_root=str(ws_root) if ws_root else None,
+                    judge=_shell_judge,
                 ),
             )
         _reused_detect = (
@@ -3830,6 +3892,7 @@ async def run_mission(
                         if use_v2_workspace else None
                     ),
                     workspace_root=str(ws_root) if ws_root else None,
+                    judge=_shell_judge,
                 ),
             )
 
@@ -3898,6 +3961,8 @@ async def run_mission(
                     )
                 ),
                 artifact_root=ws_root,
+                user_id=user_id,
+                judge=_shell_judge,
                 # analysis 是单实例共享专家：Attack/Reserve 内部调用会拿这把锁，
                 # 指挥官后台派工必须共用同一把，否则并发 reply。
                 role_locks={"analysis": analysis_lock},
@@ -3949,6 +4014,7 @@ async def run_mission(
                         command, mission_runtime.mission.target, registry=scope_registry, timeout=45)
                 ),
                 workspace_root=str(ws_root) if use_v2_workspace else None,
+                user_id=user_id,
         )
             main_agent = orchestrator
             main_agent_prefix = "[Orchestrator] "
@@ -3990,6 +4056,13 @@ async def run_mission(
         # 经验注入（记忆闭环）：fast 模式不走 Brain，此前完全无历史经验
         # 可参考；这里把脱敏经验提示并入首条指令（standard 由 Brain 注入）
         experience_hint = get_experience_hint()
+        # 跨任务资产索引：同目标历史侦察摘要（Brain 侧已有，这里给 Orchestrator/Captain）
+        prior_hint = _prior_recon_hint(runtime, user_id, mission_runtime.mission)
+        if prior_hint:
+            prior_hint = f"\n\n{prior_hint}"
+            mission_runtime.mission.record(
+                "system", "prior_recon_injected", consumer="orchestrator", source="asset_index",
+            )
         if run_mode == "fast":
             if experience_hint:
                 experience_hint = f"\n\n{experience_hint}\n（以上为脱敏历史经验，仅供方向参考，须以当前证据验证）"
@@ -4003,7 +4076,7 @@ async def run_mission(
                 f"{json.dumps(mission_runtime.mission.context_layers(limit=6), ensure_ascii=False)}\n"
                 "速度优先：立即 spawn_expert 派出对口专家解题；专家报告就是结论。"
                 "拿到 flag 立即 fast_complete_mission 收尾（绑定了平台时优先 submit_flag）。"
-                f"{experience_hint}{orch_context}"
+                f"{experience_hint}{prior_hint}{orch_context}"
             )
         else:
             # O9 首轮注入瘦身：该消息常驻上下文、每轮模型调用重复 prefill。
@@ -4023,7 +4096,7 @@ async def run_mission(
                 "否则直接基于 Facts/Evidence 推进。对待验证判断先登记 Hypothesis 并在"
                 "dispatch 时关联其 ID；遇到 Failed Path 按 resolution 执行 Retry/Fallback/停止路径。"
                 "结束时必须调用 complete_mission（渗透模式：完成漏洞验证、后渗透评估与证据固化后，按已验证结论判定 success，不以获取 Flag 为唯一判据）。"
-                f"{orch_context}"
+                f"{prior_hint}{orch_context}"
             )
         # 对话式续跑：操作员本轮新指令必须出现在第一条指令里——否则模型只看得到
         # 旧计划，会按原结论再收尾一次。steering 队列在正常流程中由主循环消费，
@@ -4575,6 +4648,7 @@ async def run_mission(
             user_id=user_id,
             fast_summary=bool(fast_summary or run_mode != "fast"),
         )
+        _flush_judge_decisions(mission_runtime.mission, _shell_judge)
         clear_session_token_total(session_id or mission_id)
         return mission_runtime.mission
 
@@ -4614,6 +4688,7 @@ async def run_mission(
         )
         if event_callback is not None:
             event_callback("task_error", error=str(exc), agent="system")
+        _flush_judge_decisions(mission_runtime.mission, _shell_judge)
         return mission_runtime.mission
 
     except Exception:  # noqa: BLE001 - 未预期异常统一先出报告再向上抛出

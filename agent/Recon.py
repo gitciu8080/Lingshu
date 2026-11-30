@@ -51,12 +51,13 @@ def create_network_recon_agent(
     vision_roots: tuple[str | Path, ...] = (),
     include_cve_search: bool = True,
     include_intel: bool = False,
+    judge=None,
 ) -> Agent:
     # ``workdir`` 是网络 Recon 的任务命令工作目录：API 的 v2
     # 会传入会话 WorkDir，legacy 模式传入全局 WorkDir，禁止回退到源码根目录。
     tools = [
-        create_scoped_shell_tool(target, workdir, timeout, registry=scope_registry, role="recon", artifact_root=artifact_root),
-        create_parallel_scoped_shell_tool(target, workdir, timeout, registry=scope_registry, role="recon", artifact_root=artifact_root),
+        create_scoped_shell_tool(target, workdir, timeout, registry=scope_registry, role="recon", artifact_root=artifact_root, judge=judge),
+        create_parallel_scoped_shell_tool(target, workdir, timeout, registry=scope_registry, role="recon", artifact_root=artifact_root, judge=judge),
         *create_tool_catalog_tools("recon", categories={"recon", "web"}),
     ]
     # 授权页面截图（chromium headless）：浏览器缺失时自动降级不挂载
@@ -110,6 +111,7 @@ def create_artifact_triage_agent(
     vision_roots: tuple[str | Path, ...] = (),
     capability_categories: set[str] | None = None,
     category_decision: dict | None = None,
+    judge=None,
 ) -> Agent:
     """创建文件分析 Agent，工作目录约束在 workdir 内。"""
     selected = set(capability_categories or {"forensics", "reverse", "mobile", "misc"})
@@ -117,8 +119,8 @@ def create_artifact_triage_agent(
     tools = [
             # 分析输入仍在 workdir；Shell 的相对写入也必须落在同一任务目录，
             # 不能因加载项目 Skills 而把项目根目录误作 cwd。
-            create_scoped_shell_tool(str(workdir), workdir, timeout, role="recon", artifact_root=artifact_root),
-            create_parallel_scoped_shell_tool(str(workdir), workdir, timeout, role="recon", artifact_root=artifact_root),
+            create_scoped_shell_tool(str(workdir), workdir, timeout, role="recon", artifact_root=artifact_root, judge=judge),
+            create_parallel_scoped_shell_tool(str(workdir), workdir, timeout, role="recon", artifact_root=artifact_root, judge=judge),
             *create_tool_catalog_tools("triage", categories=catalog_categories),
         ]
     if selected.intersection({"forensics", "misc", "osint", "ai-ml"}):

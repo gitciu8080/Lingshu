@@ -135,6 +135,13 @@ class RuntimeConfig:
     # legacy: 旧行为（全局 WorkDir），仅用于打开旧会话，不新建 Workspace v2。
     workspace_mode: str = "local"
 
+    # ── 跨任务资产索引（同目标二次渗透复用侦察）──
+    # 只读注入（历史侦察摘要）+ 显式 import_prior_assets 工具；不自动并入台账。
+    cross_mission_index: bool = True
+    # 灰区命令 LLM 裁决层（静态 deny 之后、人工审批之外的中间层）
+    judge_enabled: bool = True
+    judge_timeout: float = 12.0
+
     @classmethod
     def from_env(cls, user_id: int | None = None) -> "RuntimeConfig":
         """构建运行时配置；注册表覆盖按 ``user_id`` 划定的模型池加载。
@@ -221,6 +228,16 @@ class RuntimeConfig:
             token_soft_budget=max(0, int(os.getenv("LINGSHU_TOKEN_SOFT_BUDGET", "0"))),
             # Workspace 模式：默认 local；legacy 仅用于打开旧会话
             workspace_mode=workspace_mode,
+            # 跨任务资产索引与灰区裁决层：默认开启，显式 =0 关闭
+            cross_mission_index=os.getenv(
+                "LINGSHU_CROSS_MISSION_INDEX", "1",
+            ).strip().lower() in ("1", "true", "yes", "on"),
+            judge_enabled=os.getenv(
+                "LINGSHU_JUDGE_ENABLED", "1",
+            ).strip().lower() in ("1", "true", "yes", "on"),
+            judge_timeout=max(
+                3.0, min(float(os.getenv("LINGSHU_JUDGE_TIMEOUT", "12")), 60.0),
+            ),
         )
         # Web 管理界面启用的注册表配置优先于 .env，且按 user_id 划定的
         # 模型池加载（详见 from_env docstring）。注册表故障不能阻断主服务，

@@ -106,7 +106,7 @@ def register_expert_report(
             )
 
     if finding_label:
-        mission.add_finding(finding_label, text)
+        mission.add_finding(finding_label, text, evidence_id=evidence.id)
     if checkpoint_reason:
         store.checkpoint(mission, checkpoint_reason)
     if save:

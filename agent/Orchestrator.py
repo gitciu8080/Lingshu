@@ -16,6 +16,7 @@ from Tools.AgenticMemory import (
 )
 from core.TaskState import (
     _ALLOWED_TRANSITIONS,
+    EndpointRecord,
     MissionState,
     MissionStore,
     Phase,
@@ -102,16 +103,20 @@ def _register_endpoints(
     *,
     source: str,
     evidence_id: str,
-) -> int:
-    """把报告里的 URL / METHOD+路径 确定性登记为端点记录，返回新增条数。
+) -> list[EndpointRecord]:
+    """把报告里的 URL / METHOD+路径 确定性登记为端点记录，返回本次涉及的记录。
 
     资产台账只到 host:port，报告里的发现因此回连不到具体 URL。端点层的职责
     就是把「哪台机器的哪个路径、什么方法、什么状态码、什么标题」记下来。
+
+    返回值是**记录对象**（add_endpoint 合并时返回既有记录，id 稳定）——
+    调用方据此把 endpoint_ids 作为锚点写进 attack_chain/findings，
+    威胁建模视图就能精确挂载，不必再按时间窗猜归属。
     """
-    before = len(mission.endpoints)
+    records: list[EndpointRecord] = []
     default_host = str((mission.target_spec or {}).get("host") or mission.target or "")
     for endpoint in extract_endpoints([report], default_host=default_host):
-        mission.add_endpoint(
+        records.append(mission.add_endpoint(
             endpoint["host"],
             path=endpoint["path"],
             method=endpoint["method"],
@@ -122,8 +127,8 @@ def _register_endpoints(
             params=endpoint.get("params") or [],
             source=source,
             evidence_ids=[evidence_id],
-        )
-    return len(mission.endpoints) - before
+        ))
+    return records
 
 
 def _auto_expand_scope_for_asset(
@@ -227,6 +232,7 @@ def create_orchestrator_agent(
     extra_experts: dict[str, Any] | None = None,
     workspace_root: str | None = None,
     tier_scale: float = 1.0,
+    user_id: int | None = None,
 ) -> Agent:
     # ── 端点分档（2026-11-15 一刀切排查）：本地=1.0，云端=4.0 ──
     # 派遣窗口（target_info/focus/objective/差量事实）与报告回灌上限随
@@ -540,9 +546,16 @@ def create_orchestrator_agent(
                 evidence_note=f"evidence={evidence.id}",
             ):
                 store.save(mission)
-        mission.add_finding("Recon", report)
-        _register_endpoints(
+        # 先登记端点以拿到稳定 id，再写 finding 时带上锚点（精确 归属）
+        _recon_endpoints = _register_endpoints(
             mission, report, source=selected_recon.name, evidence_id=evidence.id,
+        )
+        mission.add_finding(
+            "Recon", report,
+            evidence_id=evidence.id,
+            endpoint_ids=[record.id for record in _recon_endpoints],
+            attempt_id=attempt.id,
+            anchor_source="report_extract",
         )
         mission.finish_attempt(
             attempt,
@@ -947,15 +960,36 @@ def create_orchestrator_agent(
                 category=str((mission.category_decision or {}).get("primary") or ""),
                 confidence=0.85,
             )
-        _register_endpoints(
+        _attack_endpoints = _register_endpoints(
             mission, report, source=attack_agent.name, evidence_id=evidence.id,
         )
+        # 资产锚点：只认本任务已登记的 (host, port)，不额外扩充台账
+        _endpoint_pairs = {
+            (str(record.host).lower(), record.port) for record in _attack_endpoints
+        }
+        _anchor_asset_ids = [
+            asset.id for asset in mission.assets
+            if (str(asset.host).lower(), asset.port) in _endpoint_pairs
+        ]
+        _anchor_endpoint_ids = [record.id for record in _attack_endpoints]
         mission.add_attack_step(
-            objective, report, service, cve, evidence_id=evidence.id,
+            objective, report, service, cve,
+            evidence_id=evidence.id,
+            endpoint_ids=_anchor_endpoint_ids,
+            asset_ids=_anchor_asset_ids,
+            attempt_id=attempt.id,
+            anchor_source="report_extract",
         )
         # 发现与证据/验证状态绑定：报告出现在 findings 时间线，UI/报告可按
         # evidence_id 回查 verified/failed，未验证的只算候选发现。
-        mission.add_finding(attack_agent.name, report, evidence_id=evidence.id)
+        mission.add_finding(
+            attack_agent.name, report,
+            evidence_id=evidence.id,
+            endpoint_ids=_anchor_endpoint_ids,
+            asset_ids=_anchor_asset_ids,
+            attempt_id=attempt.id,
+            anchor_source="report_extract",
+        )
         mission.finish_attempt(
             attempt,
             "success",
@@ -1155,7 +1189,7 @@ def create_orchestrator_agent(
                 category=signal.category,
                 confidence=signal.confidence,
             )
-        mission.add_finding("Reserve", report)
+        mission.add_finding("Reserve", report, evidence_id=evidence.id)
         mission.finish_attempt(
             attempt,
             "success",
@@ -1794,6 +1828,13 @@ def create_orchestrator_agent(
                 item["status"] = "skipped"
         store.checkpoint(mission, "mission_terminal")
         push_plan_update(mission, event_callback)
+        # 跨任务资产索引：同目标二次渗透可复用本次侦察（失败只记日志，不阻断收尾）
+        try:
+            from core.asset_index import index_mission_safely
+
+            index_mission_safely(mission.session_id, mission)
+        except Exception:
+            pass
         # P0-D：任务终态前确定性提炼失败/成功教训并随长期记忆存档；
         # 提炼失败不阻断任务收尾（安全降级为空列表）。
         try:
@@ -2133,6 +2174,15 @@ def create_orchestrator_agent(
         AllowedFunctionTool(request_exploitation_approval, is_concurrency_safe=False),
         create_query_memory_tool(),
     ]
+    # 跨任务资产索引：同目标历史台账可显式导入（只读摘要已在首轮上下文里）
+    try:
+        from Tools.PriorAssets import create_prior_assets_tool
+
+        tools.append(create_prior_assets_tool(
+            mission, user_id=user_id, current_session_id=mission.session_id,
+        ))
+    except Exception:  # noqa: BLE001 — 索引缺失不影响主工具面
+        pass
     category = str((mission.category_decision or {}).get("primary") or "unknown")
     target_kind = str((mission.target_spec or {}).get("kind") or "")
     # 题型可在运行期依据新证据切换。始终注册本地逆向能力，使 Web→reverse
@@ -2251,7 +2301,7 @@ def create_orchestrator_agent(
                 confidence=0.8,
             )
             if text:
-                mission.add_finding(key, text)
+                mission.add_finding(key, text, evidence_id=evidence.id)
             mission.record(
                 "Orchestrator", "aux_expert_completed", role=key,
                 evidence_id=evidence.id,

@@ -69,6 +69,7 @@ from Tools.tooling import (
 from types import SimpleNamespace
 from core.api_workspace import (
     list_artifacts as _list_workspace_artifacts,
+    read_artifact_text as _read_artifact_text,
     resolve_artifact_path as _resolve_artifact_path,
     workspace_summary as _workspace_summary,
 )
@@ -726,7 +727,7 @@ def _message_to_event(message: dict) -> dict:
         "approval_required", "approval_resolved", "plan_updated", "nss_submit",
         "slab_submit", "expert_joined", "report_ready", "agent_reply_started",
         "agent_reply_finished", "agent_reply_error", "agent_reply_cancelled",
-        "mission_end",
+        "tool_result", "tool_result_summary", "mission_end",
     ):
         try:
             event.update(json.loads(content))
@@ -849,6 +850,23 @@ def _save_long_term_memory(session_id, target, goal, phase, success, flag, summa
         )
     except Exception:
         pass
+
+
+def _index_mission_assets(session_id: str) -> None:
+    """把该会话的 mission 快照写入跨任务资产索引（幂等；失败不阻断收尾）。
+
+    标准模式已在 Orchestrator 收尾时索引过一次；这里补快速模式与
+    CLI→API 的缺口，重复 upsert 无副作用。
+    """
+    try:
+        session_file = _sessions_dir / f"{session_id}.json"
+        if not session_file.is_file():
+            return
+        from core.asset_index import index_mission
+
+        index_mission(session_id, json.loads(session_file.read_text(encoding="utf-8")))
+    except Exception:  # noqa: BLE001 — 索引增强能力，失败只记日志
+        logger.debug("跨任务资产索引失败: %s", session_id, exc_info=True)
 
 
 
@@ -1206,6 +1224,11 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
             )
         except Exception:
             pass
+        # 跨任务资产索引（快速模式与 CLI→API 的补口；标准模式已在收尾时索引）
+        try:
+            await asyncio.to_thread(_index_mission_assets, session_id)
+        except Exception:  # noqa: BLE001
+            pass
         # 终态会话保留轻量上下文：SSE 订阅心跳与终态后追问（QA）共用。
         # Agent/进程/工作区对象已在上方全部回收，ctx 只承载事件订阅。
         _active_sessions.pop(session_id, None)
@@ -1248,6 +1271,16 @@ async def _app_lifespan(_: FastAPI):
     _workspace_janitor_task = asyncio.create_task(
         _workspace_janitor_loop(), name="lingshu-workspace-janitor",
     )
+    # 跨任务资产索引回填：后台线程扫 mission JSON，未变化的会话按 mtime 跳过；
+    # 索引是增强能力，失败只记日志，不阻断启动。
+    try:
+        runtime_cfg = RuntimeConfig.from_env()
+        if getattr(runtime_cfg, "cross_mission_index", True):
+            from core.asset_index import start_backfill_thread
+
+            start_backfill_thread()
+    except Exception:  # noqa: BLE001
+        logger.exception("跨任务资产索引回填启动失败（不阻断启动）")
     antsword = get_antsword_service()
     try:
         try:
@@ -4054,6 +4087,34 @@ async def get_session_artifacts(
     }
 
 
+@app.get("/api/session/{session_id}/artifacts/text")
+async def get_session_artifact_text(
+    session_id: str,
+    path: str,
+    max_bytes: int = 200_000,
+    current_user: dict = Depends(get_current_user),
+):
+    """在线读取文本产物（工具 stdout/stderr、日志、JSON 等）。
+
+    只返回前 ``max_bytes``（硬上限 200KB），前端用 ``truncated`` 提示下载
+    完整文件；含 NUL 的二进制返回 415，由前端回退为下载。
+    """
+    await _verify_session_owner(session_id, current_user["id"])
+    try:
+        payload = await asyncio.to_thread(
+            _read_artifact_text,
+            get_workspace_service(), current_user["id"], session_id, path,
+            max_bytes=max_bytes,
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="产物不存在") from None
+    except (PermissionError, ValueError):
+        raise HTTPException(status_code=403, detail="路径超出工作区范围") from None
+    if payload.get("binary"):
+        raise HTTPException(status_code=415, detail="该产物为二进制文件，请下载查看")
+    return payload
+
+
 @app.get("/api/session/{session_id}/artifacts/file")
 async def get_session_artifact_file(
     session_id: str,
@@ -4471,9 +4532,13 @@ async def get_dashboard(current_user: dict = Depends(get_current_user)):
         **stats,
         "settled_completed": completed,
         "success_rate": round(completed / finished * 100, 1) if finished else None,
+        # platform_usage_summary 返回 calls/input_tokens/output_tokens（_total_row），
+        # 这里汇总成前端要的总数；统计失败（usage={}）时保持 null 让前端显示 —
         "token_usage": {
-            "total_tokens": (usage or {}).get("total_tokens"),
-            "calls": (usage or {}).get("total_calls"),
+            "total_tokens": (
+                usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+            ) if usage else None,
+            "calls": usage.get("calls") if usage else None,
         },
     }
 
