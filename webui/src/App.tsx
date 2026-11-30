@@ -210,6 +210,7 @@ type Mission = Record<string, unknown> & {
   hypotheses?: HypothesisView[];
   active_hypothesis?: HypothesisView | null;
   evidence_records?: EvidenceView[];
+  attempts?: unknown[];
 };
 type EvidenceView = {
   id?: string;
@@ -3012,6 +3013,18 @@ function ConsoleApp() {
   const modelDisplay = modelName === "默认模型"
     ? "默认模型"
     : `${modelName} · ${intensityLabel}`;
+  // 执行统计：轮次=专家派遣次数；步数=计划完成数/总数（无计划退回轮次）；
+  // 工具=本会话工具调用条数。数据都已在 detail / eventStore 里，无需额外请求。
+  const attemptCount = Array.isArray(detail.attempts) ? detail.attempts.length : 0;
+  const planTotal = Array.isArray(detail.plan_items) ? detail.plan_items.length : 0;
+  const planDone = planTotal
+    ? detail.plan_items!.filter((item) => item.status === "completed").length
+    : 0;
+  const execStats = {
+    rounds: attemptCount,
+    steps: planTotal ? `${planDone}/${planTotal}` : String(attemptCount),
+    toolCalls: toolEvents.length,
+  };
   const isLive = current?.is_live === true;
   // 当前查看会话的运行模式（创建时固化；顶栏仅展示，不再作为全局切换开关）
   const sessionRunMode: RunMode =
@@ -3845,18 +3858,32 @@ function ConsoleApp() {
                 {fullGoal}
               </button>
             </div>
-            <div>
-              <span>审批</span>
-              <b
-                className={`approval-state ${approvalMeta.tone}`}
-                title={String(detail.exploitation_approval_decision || approvalMeta.label)}
-              >
-                {approvalMeta.label}
-              </b>
-            </div>
-            <div>
-              <span>模型</span>
-              <b title={`思考强度: ${intensityLabel}`}>{modelDisplay}</b>
+            <div className="mission-status-cell">
+              <div className="mission-status-row">
+                <span>审批</span>
+                <b
+                  className={`approval-state ${approvalMeta.tone}`}
+                  title={String(detail.exploitation_approval_decision || approvalMeta.label)}
+                >
+                  {approvalMeta.label}
+                </b>
+                <i className="mission-status-sep" aria-hidden="true" />
+                <span>模型</span>
+                <b
+                  className="mission-status-model"
+                  title={`${modelName}｜思考强度: ${intensityLabel}`}
+                >
+                  {modelName}
+                </b>
+              </div>
+              <div className="mission-status-row mission-stats">
+                <span>轮次</span>
+                <b title="专家派遣轮次（每次 dispatch 计一轮）">{execStats.rounds}</b>
+                <span>步数</span>
+                <b title="计划条目完成数 / 总数；无计划时显示派遣轮次">{execStats.steps}</b>
+                <span>工具</span>
+                <b title="本会话工具调用次数（含并行子命令批次）">{execStats.toolCalls}</b>
+              </div>
             </div>
           </section>
           <section
