@@ -193,4 +193,27 @@ describe("Agent stream event isolation", () => {
     expect(store.items).toHaveLength(1);
     expect(store.items[0].content).toBe("补充情报");
   });
+
+  it("ignores meta-only events that used to render as 「任务状态已更新」", () => {
+    const store = emptyEventStore();
+    // 长任务里每次工具调用都会发一条 tool_result_summary（agent 为空、内容是 JSON）
+    for (let index = 0; index < 25; index += 1) {
+      mergeEventInto(store, {
+        event_type: "tool_result_summary",
+        content: JSON.stringify({ tool: "scoped_shell", action_id: `x${index}`, tail: "…" }),
+      });
+    }
+    // 端点/计划/目标信息/Agent 生命周期同样不进对话流
+    mergeEventInto(store, { event_type: "endpoint_updated", content: "{}" });
+    mergeEventInto(store, { event_type: "plan_updated", content: "{}" });
+    mergeEventInto(store, { event_type: "target_info", content: "{}" });
+    mergeEventInto(store, { event_type: "agent_reply_started", agent_name: "Alex" });
+    mergeEventInto(store, { event_type: "agent_reply_finished", agent_name: "Alex" });
+
+    expect(store.items).toHaveLength(0);
+
+    // 真实对话事件仍然进入
+    mergeEventInto(store, { event_type: "text_end", agent_name: "Alex", content: "结论" });
+    expect(store.items).toHaveLength(1);
+  });
 });

@@ -487,6 +487,24 @@ function cloneEventStore(store: EventStore): EventStore {
   };
 }
 
+/** 纯元数据事件：不进对话流。
+ *
+ * - plan_updated / target_info：进计划面板与任务条，本就不该出现为消息；
+ * - tool_result_summary：旧版补位事件（尾 300 字），已被 tool_result 合并进
+ *   工具条目取代；它 agent_name 为空、内容是 JSON，会被当成 system 事件
+ *   渲染成「任务状态已更新」——长任务里每次工具调用刷一条，实测刷屏；
+ * - endpoint_updated：资产测绘视图单独订阅；
+ * - agent_reply_started/finished：生命周期标记，无展示语义。
+ */
+const NON_CONVERSATION_EVENTS = new Set([
+  "plan_updated",
+  "target_info",
+  "tool_result_summary",
+  "endpoint_updated",
+  "agent_reply_started",
+  "agent_reply_finished",
+]);
+
 export function mergeEventInto(store: EventStore, value: Event): void {
   const event = safeEvent(value);
   const kind = kindOf(event);
@@ -503,7 +521,7 @@ export function mergeEventInto(store: EventStore, value: Event): void {
   const streamKey = String(explicitStreamKey || `${agent}:${family}`);
   const familyKey = `${agent}:${family}`;
 
-  if (["plan_updated", "target_info"].includes(kind)) return;
+  if (NON_CONVERSATION_EVENTS.has(kind)) return;
 
   // 已归并的 EventStore 在操作员发送状态更新等低频场景会重建索引；
   // 重建时必须重新登记仍在流式输出的块，后续 delta 才能 O(1) 命中。
@@ -2101,6 +2119,8 @@ const AgentCard = memo(function AgentCard({ event: value }: { event: Event }) {
     kind = kindOf(event),
     data = dataOf(event),
     displayName = info.name.includes(" - ") ? info.name : info.expert;
+  // 元数据事件不渲染（历史会话回放/旧缓存里可能仍有存量）
+  if (NON_CONVERSATION_EVENTS.has(kind)) return null;
   const isUserMessage = kind === "user_message" || info.agentKey === "user";
   const isStreaming = kind === "text_stream" || kind === "thinking_stream";
   const text = rawText;
