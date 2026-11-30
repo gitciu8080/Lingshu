@@ -142,11 +142,13 @@ GRAY_RULES: tuple[GrayRule, ...] = (
         id="mass_scan",
         category="高负载扫描",
         hint="高并发/高速率探测：可能压垮目标服务，属破坏性风险",
+        # 只认「明显越过常规渗透节奏」的强度：-T4 是 nmap 默认实践，不裁决；
+        # --min-rate 200 在授权内网扫描里很常见，阈值抬到 1000 以上。
         patterns=_p(
-            r"\bnmap\b[^\n]*\s-T[45]\b",
-            r"\bnmap\b[^\n]*--min-rate\s*(?:[2-9]\d{2}|\d{4,})",
+            r"\bnmap\b[^\n]*\s-T5\b",
+            r"\bnmap\b[^\n]*--min-rate\s*(?:\d{4,}|[1-9]\d{3,})",
             r"\b(?:hydra|medusa|patator)\b",
-            r"\b(?:ffuf|wfuzz|gobuster|feroxbuster)\b[^\n]*(?:-t\s*(?:[3-9]\d|\d{3,})|-rate\s*\d{2,})",
+            r"\b(?:ffuf|wfuzz|gobuster|feroxbuster)\b[^\n]*(?:-t\s*(?:[5-9]\d|\d{3,})|-rate\s*\d{3,})",
             r"\b(?:masscan|zmap)\b",
         ),
     ),

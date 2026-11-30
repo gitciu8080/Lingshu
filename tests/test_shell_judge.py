@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from Tools.judge import JudgeVerdict, ShellJudge, build_shell_judge
+from Tools.judge import (
+    JudgeVerdict, ShellJudge, build_shell_judge, parse_json_payload,
+)
 from Tools.judge_rules import classify_command, rule_ids
 from Tools.tooling import create_scoped_shell_tool
 
@@ -134,6 +137,63 @@ class ShellJudgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["cwd"], "/work/dir")
         self.assertEqual(record["matched"], ["persistence"])
         self.assertNotIn("history", record)   # 不含任何对话历史字段
+
+
+class _FakeTextOnlyModel:
+    """模拟不支持结构化输出（tool call）的端点：结构化调用抛错，纯文本可读。"""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.structured_calls = 0
+        self.text_calls = 0
+
+    async def generate_structured_output(self, messages, structured_model, **kwargs):
+        self.structured_calls += 1
+        raise RuntimeError("Failed to generate structured output for model.")
+
+    async def __call__(self, messages, **kwargs):
+        self.text_calls += 1
+        return SimpleNamespace(get_text_content=lambda: self.text)
+
+
+class JudgeFallbackTest(unittest.IsolatedAsyncioTestCase):
+    def test_parse_json_payload_tolerates_wrapping(self) -> None:
+        payload = {"decision": "allow", "reason": "只读"}
+        self.assertEqual(parse_json_payload(json.dumps(payload)), payload)
+        self.assertEqual(
+            parse_json_payload("```json\n" + json.dumps(payload) + "\n```"), payload,
+        )
+        self.assertEqual(
+            parse_json_payload("判定如下：\n" + json.dumps(payload) + "\n以上。"), payload,
+        )
+        self.assertIsNone(parse_json_payload("完全没有 JSON"))
+        self.assertIsNone(parse_json_payload(""))
+
+    async def test_text_fallback_when_structured_unsupported(self) -> None:
+        model = _FakeTextOnlyModel('{"decision": "allow", "rule": "mass_scan", "reason": "授权内网常规扫描"}')
+        judge = ShellJudge(timeout=5.0)
+        judge._model = model
+        judge._model_tried = True
+
+        verdict = await judge.review("nmap -T5 10.0.0.5", cwd="/tmp")
+        self.assertEqual(verdict.decision, "allow")
+        self.assertEqual(model.structured_calls, 1)
+        self.assertEqual(model.text_calls, 1)
+        self.assertTrue(judge._structured_disabled)
+
+        # 第二次直接走文本路径，不再重复失败一次
+        await judge.review("nmap -T5 10.0.0.6", cwd="/tmp")
+        self.assertEqual(model.structured_calls, 1)
+        self.assertEqual(model.text_calls, 2)
+
+    async def test_text_without_json_still_fails_closed(self) -> None:
+        model = _FakeTextOnlyModel("我认为这个命令应该可以执行。")
+        judge = ShellJudge(timeout=5.0)
+        judge._model = model
+        judge._model_tried = True
+        verdict = await judge.review("history -c", cwd="/tmp")
+        self.assertTrue(verdict.denied)
+        self.assertIn("裁决层异常", verdict.reason)
 
 
 class ScopedShellJudgeIntegrationTest(unittest.IsolatedAsyncioTestCase):
