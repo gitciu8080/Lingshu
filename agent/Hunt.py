@@ -27,6 +27,27 @@ from Tools.workspace_tools import create_workspace_tools
 HUNT_EXPERT = "Hunt - 威胁狩猎分析师"
 
 
+def build_hunt_prompt(*, read_only: bool, target: str | None, workdir: str) -> str:
+    """Hunt 系统提示词：静态模板 + 按模式追加的边界说明。
+
+    `read_only=False`（应急响应）时追加远程取证段——本机只读白名单覆盖不到
+    「登录目标主机查进程/网络/日志」，但范围校验与灰区裁决仍然生效。
+    """
+    prompt = load_prompt("HUNT")
+    if not read_only:
+        prompt += (
+            "\n\n## 应急响应远程取证模式（本次任务已启用）\n"
+            f"- 授权目标：{target or workdir}\n"
+            "- 允许通过 `ssh` / `sshpass` / `scp` 登录**该授权目标**执行只读取证命令"
+            "（进程、网络连接、文件清单、日志、计划任务），这是 IR 场景的核心取证手段。\n"
+            "- 所有网络命令必须显式包含授权目标 IP，否则会被范围校验拒绝；"
+            "不要尝试访问授权目标之外的任何主机。\n"
+            "- 仍然禁止：修改目标机配置/删除文件/安装软件/持久化/把数据外传到第三方；"
+            "灰区裁决层会拒绝这类命令。取证产出优先落到工作目录，报告里写清命令与原始输出。\n"
+        )
+    return prompt
+
+
 def create_hunt_agent(
     model: Any,
     *,
@@ -40,13 +61,20 @@ def create_hunt_agent(
     workspace_root: str | None = None,
     max_iters: int = 12,
     judge: Any = None,
+    target: str | None = None,
+    read_only: bool = True,
 ) -> Agent:
-    """装配只读检索专家。
+    """装配威胁狩猎专家。
 
     Args:
         workdir: 执行目录（会话工作区/证据目录）。
-        scope_registry: 传给只读 shell 做范围校验；只读白名单本身不含出网工具。
+        scope_registry: 传给 shell 做范围校验（网络命令必须命中授权目标）。
         workspace_root: 非空时挂载 workspace_read/glob/grep（按相对路径读回全文）。
+        target: 任务授权目标。**必须传任务目标本身，不能传 workdir**——此前误传
+            workdir 会让 `ssh/scp` 类命令被判"未包含授权目标"，Hunt 因此完全无法
+            在目标主机上取证。
+        read_only: True 时 shell 只放行本地查验白名单（默认）；应急响应（IR）
+            需要登录目标主机做远程取证，由调用方传 False（仍受范围校验 + 灰区裁决）。
     """
     from pathlib import Path as _Path
 
@@ -92,13 +120,14 @@ def create_hunt_agent(
     tools: list[AllowedFunctionTool] = [
         AllowedFunctionTool(build_timeline, is_read_only=True),
         create_scoped_shell_tool(
-            workdir,
+            # 第一个参数是**范围校验目标**，必须是任务目标；第二个才是 cwd
+            str(target or workdir),
             workdir,
             timeout,
             registry=scope_registry,
             role="hunt",
             artifact_root=artifact_root,
-            read_only=True,
+            read_only=read_only,
             judge=judge,
         ),
         *create_tool_catalog_tools("triage", categories={"forensics"}),
@@ -106,7 +135,9 @@ def create_hunt_agent(
     if workspace_root:
         tools.extend(create_workspace_tools(workspace_root))
 
-    prompt = load_prompt("HUNT")
+    prompt = build_hunt_prompt(
+        read_only=read_only, target=target, workdir=workdir,
+    )
     agent = Agent(
         name=HUNT_EXPERT,
         system_prompt=prompt,

@@ -1623,14 +1623,65 @@ def create_scoped_shell_tool(
 # 任何写操作/网络探测/脚本执行都不在列——需要时派对应专家 Agent。
 # 注意：sed/awk 不在列（-i 原地写、system() 执行能力无法在命令层排除）。
 _READ_ONLY_COMMANDS: frozenset[str] = frozenset({
+    # 文件与二进制查验
     "file", "cat", "head", "tail", "strings", "xxd", "od", "hexdump",
     "binwalk", "ls", "find", "stat", "wc", "md5sum", "sha1sum", "sha256sum",
     "sha512sum", "exiftool", "identify", "du", "basename", "dirname",
     "realpath", "readlink", "grep", "egrep", "fgrep", "rg",
     "cut", "sort", "uniq", "tr", "diff", "cmp", "date", "uname", "id",
     "base64", "rev", "seq",
+    # 文本处理（取证常要按时间/字段重排日志）
+    "awk", "sed", "jq", "column", "nl",
+    # 进程与网络快照（HUNT.md 已承诺，此前缺失导致 ps/ss 被拒）
+    "ps", "pgrep", "pstree", "top", "lsof", "ss", "netstat", "ip",
+    "ifconfig", "route", "arp", "nstat",
+    # 日志与登录痕迹
+    "journalctl", "dmesg", "last", "lastlog", "lastb", "who", "w", "users",
+    "utmpdump", "ausearch", "aureport",
+    # 系统/存储只读视图（mount/hostname 不列入：带参数即改状态）
+    "df", "lsblk", "lsmod", "free", "uptime",
+    "getcap", "getenforce", "aa-status", "sestatus",
+    # 流量取证（-r 读包；被动抓包同属只读观察）
+    "tcpdump", "tshark", "capinfos", "editcap",
+    # 命令探测
+    "which", "command", "type", "whereis",
 })
 _READ_ONLY_OUTPUT_REDIRECT = re.compile(r"(?:^|[^<>])>{1,2}|<")
+
+# 只读模式允许的「无副作用重定向」：2>&1 合并 stderr、>/dev/null 丢弃输出。
+# 这些不写文件，是探针类命令的常规写法；此前一律拦截，导致
+# `ls -l /usr/bin/ssh 2>&1` 这类无害命令也被拒。
+# 只读模式下的变更参数：命令本身可读，但带这些参数就会改状态。
+# sed/awk/ip/find 等进白名单是为了 IR 取证（重排日志、看路由表），
+# 必须把「就地写/执行外部命令/改配置」的用法单独挡住。
+_READ_ONLY_MUTATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsed\b[^|;&]*\s(?:-i\b|--in-place|-i\S)"),
+     "sed 就地修改文件属写操作"),
+    (re.compile(r"\bawk\b[^|;&]*(?:system\s*\(|\|\s*[\"']|print\s*>|printf\s*>)"),
+     "awk 调用外部命令或写文件属执行操作"),
+    (re.compile(r"\bfind\b[^|;&]*\s-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fwrite)\b"),
+     "find 的 -delete/-exec 会改写文件系统"),
+    (re.compile(r"\bip\b[^|;&]*\s(?:set|add|del|delete|change|replace|flush|attach|detach)\b"),
+     "ip 的变更子命令会改网络配置"),
+    (re.compile(r"\bifconfig\b[^|;&]*\s(?:up|down|promisc|-promisc|mtu|add|del)\b"),
+     "ifconfig 的变更参数会改网卡状态"),
+    (re.compile(r"\broute\b[^|;&]*\s(?:add|del|delete|flush)\b"),
+     "route 增删会改路由表"),
+    (re.compile(r"\barp\b[^|;&]*\s-[ds]\b"),
+     "arp -d/-s 会改 ARP 表"),
+    (re.compile(r"\bdmesg\b[^|;&]*(?:\s-c\b|\s-C\b|--clear)"),
+     "dmesg 清空会丢日志"),
+    (re.compile(r"\bjournalctl\b[^|;&]*--vacuum"),
+     "journalctl --vacuum 会删日志"),
+    (re.compile(r"\b(?:tcpdump|tshark|editcap)\b[^|;&]*\s-w\b"),
+     "抓包写文件属写操作"),
+    (re.compile(r"\blsof\b[^|;&]*\s-[a-zA-Z]*\s*(?:-k|\+w)\b"),
+     "lsof 结束进程/写输出属变更"),
+)
+
+_READ_ONLY_HARMLESS_REDIRECT = re.compile(
+    r"\d?>>?\s*(?:/dev/null|&\d)|\d>&\d",
+)
 
 
 def _check_read_only_command(command: str) -> str | None:
@@ -1642,12 +1693,20 @@ def _check_read_only_command(command: str) -> str | None:
     command = command.strip()
     if not command:
         return "命令为空。"
-    if _READ_ONLY_OUTPUT_REDIRECT.search(command) or "`" in command or "$(" in command:
+    # 先剥掉无害重定向（2>&1 / >/dev/null）再判是否还有真实写文件/输入重定向
+    effective = _READ_ONLY_HARMLESS_REDIRECT.sub(" ", command)
+    if _READ_ONLY_OUTPUT_REDIRECT.search(effective) or "`" in command or "$(" in command:
         return (
             "[只读 Shell] 禁止重定向、输入重定向与命令替换。"
             "需要写文件或执行脚本时，请改用 spawn_expert 派对应专家。"
         )
-    segments = re.split(r"[;|&]{1,2}", command)
+    for pattern, reason in _READ_ONLY_MUTATIONS:
+        if pattern.search(effective):
+            return (
+                f"[只读 Shell] {reason}。只读模式只做观察；"
+                "需要变更请走处置通道或 spawn_expert 派对应专家。"
+            )
+    segments = re.split(r"[;|&]{1,2}", effective)
     for segment in segments:
         segment = segment.strip()
         if not segment:

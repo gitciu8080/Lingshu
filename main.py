@@ -3869,6 +3869,11 @@ async def run_mission(
                     ),
                     workspace_root=str(ws_root) if ws_root else None,
                     judge=_shell_judge,
+                    # 范围校验目标必须是任务目标（此前传 workdir，Hunt 完全无法
+                    # 对目标主机执行 ssh/scp 类取证命令）
+                    target=execution_target,
+                    # 应急响应需要登录目标主机做远程取证，只读白名单覆盖不到
+                    read_only=mission_mode != "incident_response",
                 ),
             )
         _reused_detect = (
