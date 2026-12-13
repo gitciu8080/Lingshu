@@ -18,6 +18,7 @@ Sliver 暂不实现：本机未安装 sliver-server/client，其 API 需要 prot
 """
 from __future__ import annotations
 
+from core.version import user_agent
 import asyncio
 import hashlib
 import os
@@ -159,7 +160,7 @@ async def _request(config: C2Config, payload: list[Any]) -> dict[str, Any]:
         response = requests.post(
             config.url,
             data=msgpack.packb(payload, use_bin_type=True),
-            headers={"Content-Type": "binary/message-pack"},
+            headers={"Content-Type": "binary/message-pack", "User-Agent": user_agent()},
             verify=False,
             timeout=config.timeout,
         )

@@ -5,6 +5,7 @@ Summary Agent 只负责报告内容；本模块确定性负责封面、目录、
 """
 from __future__ import annotations
 
+from core.version import user_agent
 import html
 import ipaddress
 import mimetypes
@@ -575,7 +576,9 @@ def _url_fetcher(allowed_roots: tuple[Path, ...]) -> Callable[..., Any]:
             if not _public_remote_host(url):
                 raise ValueError("拒绝访问内网、环回或保留地址的报告资源")
             opener = urllib.request.build_opener(_NoRedirect())
-            request = urllib.request.Request(url, headers={"User-Agent": "Lingshu-Report/1.0"})
+            request = urllib.request.Request(
+                url, headers={"User-Agent": user_agent("Lingshu-Report")},
+            )
             with opener.open(request, timeout=min(timeout, 15)) as response:
                 mime = response.headers.get_content_type()
                 if not mime.startswith("image/"):

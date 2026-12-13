@@ -15,6 +15,7 @@ import httpx
 from agentscope.agent import Agent, ReActConfig
 from agentscope.message import UserMsg
 
+from core.version import user_agent, user_agent_compat
 from agent.completion import completion_gate
 from agent.context import build_agent_context_config
 from agent.evidence import register_expert_report
@@ -379,7 +380,8 @@ def create_fast_captain_agent(
             url = f"{str(context.get('api_base', '')).rstrip('/')}/api/flag/submit"
             headers = {
                 "Authorization": f"Bearer {context.get('token', '')}",
-                "User-Agent": "curl/8.5.0",
+                # 平台 WAF 只放行 curl 系 UA；保留 curl 子串并带上灵枢标识
+                "User-Agent": user_agent_compat("curl/8.5.0"),
                 "Content-Type": "application/json",
             }
             payload: dict[str, Any] = {"flag": flag, "challenge_id": context.get("challenge_id")}
@@ -391,6 +393,7 @@ def create_fast_captain_agent(
             headers = {
                 "Authorization": f"Bearer {context.get('token', '')}",
                 "Content-Type": "application/json",
+                "User-Agent": user_agent(),
             }
             payload = {"flag": flag}
         response = httpx.post(url, headers=headers, json=payload, timeout=60)
@@ -499,6 +502,18 @@ def create_fast_captain_agent(
         ))
     except Exception:  # noqa: BLE001 — 索引缺失不影响主工具面
         pass
+    # 处置通道（IR）：与标准模式共用同一个工具工厂。此前 Captain 完全拿不到
+    # 处置工具，而 IR 收尾闸门对「目标要求清除/加固」强制要求一条复测通过的
+    # 处置动作——fast+IR 必然无法成功收尾。
+    if str(getattr(mission, "mission_mode", "") or "") == "incident_response":
+        from Tools.ContainmentTool import create_containment_tools
+
+        tools.extend(create_containment_tools(
+            mission=mission,
+            store=store,
+            scope_registry=scope_registry,
+            event_callback=event_callback,
+        ))
     # C2 与标准模式共用同一个工具工厂；授权只在创建任务时勾选（c2_approved）。
     # 工具存在 ≠ 可用：动作层还会校验授权与会话目标范围。
     if (mission.mission_mode or "ctf") in {

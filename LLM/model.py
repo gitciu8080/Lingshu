@@ -60,6 +60,7 @@ from core.providers import (
 )
 
 
+from core.version import user_agent
 logger = logging.getLogger(__name__)
 
 THINKING_INTENSITIES: tuple[str, ...] = ("off", "low", "medium", "high")
@@ -102,6 +103,7 @@ async def resolve_qwen_model(runtime: RuntimeConfig) -> tuple[str, bool]:
         base_url=runtime.get_base_url("qwen"),
         timeout=15.0,
         max_retries=1,
+        default_headers={"User-Agent": user_agent()},
     )
     try:
         response = await client.models.list()
@@ -750,12 +752,24 @@ def _thinking_off_payload(entry: dict[str, Any], settings: dict[str, Any]) -> di
     return None
 
 
-def _common_kwargs(settings: dict[str, Any]) -> dict[str, Any]:
+def _common_kwargs(
+    settings: dict[str, Any], *, with_ua: bool = True,
+) -> dict[str, Any]:
+    """原生驱动的公共 kwargs。
+
+    ``with_ua`` 只对接受 ``default_headers`` 的 SDK（Anthropic）开启；
+    Ollama/xAI 的客户端构造签名不同，传了会 TypeError，UA 另行处理。
+    """
+    client_kwargs: dict[str, Any] = {
+        "timeout": float(settings.get("timeout_seconds") or 600),
+    }
+    if with_ua:
+        client_kwargs["default_headers"] = {"User-Agent": user_agent()}
     return dict(
         stream=True,
         max_retries=int(settings.get("max_retries") or 3),
         context_size=int(settings.get("context_size") or 128000),
-        client_kwargs={"timeout": float(settings.get("timeout_seconds") or 600)},
+        client_kwargs=client_kwargs,
     )
 
 
@@ -808,6 +822,7 @@ def _build_gemini_model(
         client_kwargs={
             "http_options": {
                 "timeout": int(float(settings.get("timeout_seconds") or 600) * 1000),
+                "headers": {"User-Agent": user_agent()},
             },
         },
         max_retries=int(settings.get("max_retries") or 3),
@@ -826,14 +841,24 @@ def _build_ollama_model(
         thinking_enable=think,
         temperature=float(settings.get("temperature") or 0.7),
     )
-    return OllamaChatModel(
+    ollama_model = OllamaChatModel(
         credential=OllamaCredential(
             host=str(entry.get("base_url") or "") or None,
         ),
         model=model_name,
         parameters=parameters,
-        **_common_kwargs(settings),
+        **_common_kwargs(settings, with_ua=False),
     )
+    # ollama-python 会用内置 UA 覆盖用户传入的 headers，只能构造后改底层客户端；
+    # 私有属性依赖，升级失配时降级为 SDK 默认 UA（不影响功能）。
+    try:
+        client = getattr(ollama_model, "client", None)
+        inner = getattr(client, "_client", None)
+        if inner is not None and getattr(inner, "headers", None) is not None:
+            inner.headers["user-agent"] = user_agent()
+    except Exception:  # noqa: BLE001
+        logger.debug("Ollama UA 注入失败（降级为 SDK 默认 UA）", exc_info=True)
+    return ollama_model
 
 
 def _build_xai_model(
@@ -861,7 +886,7 @@ def _build_xai_model(
         ),
         model=model_name,
         parameters=parameters,
-        **_common_kwargs(settings),
+        **_common_kwargs(settings, with_ua=False),
     )
 
 
@@ -926,7 +951,10 @@ def _build_model_from_entry(
         stream=True,
         max_retries=int(settings["max_retries"] or 3),
         context_size=int(settings["context_size"] or 128000),
-        client_kwargs={"timeout": float(settings["timeout_seconds"] or 600)},
+        client_kwargs={
+            "timeout": float(settings["timeout_seconds"] or 600),
+            "default_headers": {"User-Agent": user_agent()},
+        },
     )
     gateway_mode = str(entry.get("gateway_mode") or "base_url")
 

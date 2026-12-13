@@ -28,6 +28,8 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from core.http_client import lingshu_async_client
+
 
 CTF2_API_BASE = "https://ctf2.dasctf.com/api/open/v1/user"
 DEFAULT_API_URL = os.environ.get("LINGSHU_API_URL", "http://localhost:8080")
@@ -161,7 +163,7 @@ async def _download_file(
 
 
 async def _login(api_url: str, username: str, password: str) -> str:
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         response = await client.post(
             f"{api_url}/auth/login", json={"username": username, "password": password},
         )
@@ -170,7 +172,7 @@ async def _login(api_url: str, username: str, password: str) -> str:
 
 
 async def _enabled_providers(api_url: str, web_token: str) -> set[str]:
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         response = await client.get(
             f"{api_url}/api/model-providers", headers={"Authorization": f"Bearer {web_token}"},
         )
@@ -185,7 +187,7 @@ async def _enabled_providers(api_url: str, web_token: str) -> set[str]:
 async def _start_lingshu_session(
     api_url: str, web_token: str, *, target: str, goal: str, provider: str, model: str,
 ) -> dict[str, Any]:
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with lingshu_async_client(timeout=60.0) as client:
         response = await client.post(
             f"{api_url}/api/session/start",
             headers={"Authorization": f"Bearer {web_token}"},
@@ -196,7 +198,7 @@ async def _start_lingshu_session(
 
 
 async def _get_session(api_url: str, web_token: str, session_id: str) -> dict[str, Any]:
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         response = await client.get(
             f"{api_url}/api/session/{session_id}", headers={"Authorization": f"Bearer {web_token}"},
         )
@@ -205,7 +207,7 @@ async def _get_session(api_url: str, web_token: str, session_id: str) -> dict[st
 
 
 async def _send_message(api_url: str, web_token: str, session_id: str, content: str) -> None:
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         response = await client.post(
             f"{api_url}/api/session/{session_id}/message",
             headers={"Authorization": f"Bearer {web_token}"}, json={"content": content},
@@ -218,7 +220,7 @@ async def _stream(
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     headers = {"Authorization": f"Bearer {web_token}", "Accept": "text/event-stream"}
     deadline = asyncio.get_running_loop().time() + timeout
-    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout + 30, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(timeout + 30, connect=30)) as client:
         async with client.stream("GET", f"{api_url}/api/session/{session_id}/stream", headers=headers) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
@@ -323,7 +325,7 @@ async def main() -> None:
     if not token:
         raise SystemExit("缺少 CTF2 凭据：使用 --token 或环境变量 CTF2_API_TOKEN（不会持久化）。")
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as ctf2:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as ctf2:
         grounds: list[dict[str, Any]] = []
         if args.list or args.auto:
             grounds = _items(await _ctf2_request(ctf2, "GET", "/practice/?limit=100", token))

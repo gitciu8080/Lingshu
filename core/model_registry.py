@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import sqlite3
+from core.version import user_agent
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -913,6 +914,7 @@ def fetch_provider_models(
             headers = {"Authorization": f"Bearer {api_key}"}
 
     try:
+        headers.setdefault("User-Agent", user_agent())
         response = httpx.get(url, headers=headers, params=params, timeout=_PROBE_TIMEOUT)
         response.raise_for_status()
         payload = response.json()

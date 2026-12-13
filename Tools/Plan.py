@@ -17,7 +17,18 @@ from Tools.tooling import AllowedFunctionTool
 
 # 计划条目允许的阶段归属与状态取值
 PLAN_PHASES = {"recon", "analysis", "exploitation", "post_exploitation", "complete"}
+# 应急响应轨道额外允许 IR 四阶段（Brain 提示词按模式替换 phase 枚举）。
+# 不接受会与 IR 提示词直接冲突：模型照提示输出 ir_* 会被整份计划拒绝。
+_IR_PLAN_PHASES = {"ir_identification", "ir_containment", "ir_eradication", "ir_recovery"}
 PLAN_STATUSES = {"pending", "in_progress", "completed", "failed", "skipped"}
+
+
+def allowed_plan_phases(mission: MissionState) -> set[str]:
+    """当前任务允许的计划阶段集合（IR 任务放开 IR 四阶段）。"""
+    phases = set(PLAN_PHASES)
+    if str(getattr(mission, "mission_mode", "") or "") == "incident_response":
+        phases |= _IR_PLAN_PHASES
+    return phases
 
 # 终态阶段：任务收敛后计划快照只广播一次，后续任何变更不再进 SSE
 _TERMINAL_PHASES = frozenset({Phase.COMPLETED, Phase.FAILED, Phase.CANCELLED})
@@ -130,8 +141,9 @@ def create_add_plan_tool(
         content = content.strip()
         if not content:
             return "[拒绝] content（条目描述）不能为空"
-        if phase not in PLAN_PHASES:
-            return f"[拒绝] 非法 phase: {phase or '(空)'}，可选: {sorted(PLAN_PHASES)}"
+        phases = allowed_plan_phases(mission)
+        if phase not in phases:
+            return f"[拒绝] 非法 phase: {phase or '(空)'}，可选: {sorted(phases)}"
         if status not in PLAN_STATUSES:
             return f"[拒绝] 非法 status: {status}，可选: {sorted(PLAN_STATUSES)}"
         # 防伪造闸门：标完成必须附证据
@@ -233,7 +245,7 @@ def create_submit_plan_tool(
             actual_ids.append(item_id)
             if not content:
                 return _fallback(f"[拒绝] 第 {index} 项 content 不能为空")
-            if phase not in PLAN_PHASES:
+            if phase not in allowed_plan_phases(mission):
                 return _fallback(f"[拒绝] 第 {index} 项 phase={phase or '(空)'} 非法")
             normalized.append({
                 "id": f"p{item_id}",
@@ -294,8 +306,9 @@ def create_update_plan_tool(
             return f"[拒绝] 未找到计划条目: {id or '(空)'}"
         if not (content.strip() or phase or status or evidence.strip()):
             return "[拒绝] 至少提供 content/phase/status/evidence 之一"
-        if phase and phase not in PLAN_PHASES:
-            return f"[拒绝] 非法 phase: {phase}，可选: {sorted(PLAN_PHASES)}"
+        phases = allowed_plan_phases(mission)
+        if phase and phase not in phases:
+            return f"[拒绝] 非法 phase: {phase}，可选: {sorted(phases)}"
         if status and status not in PLAN_STATUSES:
             return f"[拒绝] 非法 status: {status}，可选: {sorted(PLAN_STATUSES)}"
         # 防伪造闸门：标完成必须附工具证据

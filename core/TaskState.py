@@ -401,6 +401,9 @@ class MissionState:
     # 处置动作（封禁/隔离）会改本机状态，因此必须比利用审批更严。
     containment_approved: bool = False
     containment_actions: list[dict[str, Any]] = field(default_factory=list)
+    # 远程处置凭据（IR）：创建任务时操作员可选填 {host,user,password,port,key_path}。
+    # 只允许等于任务目标的主机（Tools/Containment.remote_from_mission 强制校验）。
+    target_auth: dict[str, Any] = field(default_factory=dict)
 
     # C2 同意（M4）：C2 权限比单次利用更大（监听器、会话命令、载荷生成），
     # 因此在 exploitation_approved 之外再要一次操作员显式授权。同样只能由
@@ -598,6 +601,26 @@ class MissionState:
         )
         if self.phase not in {Phase.FAILED, Phase.COMPLETED}:
             self.transition(Phase.FAILED, reason)
+
+    def finalize_as_cancelled(self, reason: str = "操作员取消了任务") -> None:
+        """确定性取消收敛：与 finalize_as_failed 同构，但落 CANCELLED。
+
+        API 取消此前只改 DB 状态与 SSE，不回写 MissionState，结果磁盘上是
+        `success=null + ir_identification`，与 UI 的"cancelled"三向不一致
+        （6962 会话即此形态）。取消路径统一走这里。
+        """
+        for item in self.plan_items:
+            status = item.get("status")
+            if status == "in_progress":
+                item["status"] = "failed"
+            elif status == "pending":
+                item["status"] = "skipped"
+        self.success = False
+        if not self.summary:
+            self.summary = reason
+        self.record("system", "mission_cancelled_finalized", reason=reason)
+        if self.phase not in {Phase.CANCELLED, Phase.COMPLETED, Phase.FAILED}:
+            self.transition(Phase.CANCELLED, reason)
 
     def add_finding(
         self,

@@ -27,8 +27,8 @@
 
 **incident_response 计划主线**（计划项 phase 使用 ir_identification / ir_containment / ir_eradication / ir_recovery / complete）：
 1. ir_identification 研判定位：证据保全（哈希先行）→ 初步研判（失陷确认）→ 定位攻击入口与时间线（首步→横向→现状）→ IOC 提取；
-2. ir_containment 遏制评估：评估仍在活动的威胁（存活后门/C2 连接/计划任务），给出遏制建议——只评估与验证可达性，不执行破坏性处置；
-3. ir_eradication 根除验证：列出全部持久化点位并逐一复核（不删除，交人工决策）；
+2. ir_containment 遏制评估：评估仍在活动的威胁（存活后门/C2 连接/计划任务）；处置授权在创建任务时确认（应急响应默认开启）——已授权则把清除/封禁/加固列为可执行步骤（由 Orchestrator 经 contain 通道执行并自动复测），未授权则只写成处置建议；
+3. ir_eradication 根除验证：列出全部持久化点位并逐一复核；已授权时按 contain 目录逐条清除并复测，未授权时只列清单交人工决策；
 4. ir_recovery 恢复确认：复查确认无残留迹象，输出加固与监测建议；
 5. complete 收尾：完整时间线 + IOC 清单 + 处置建议成文。
 - authorized_pentest/hybrid_taskbook 计划必须包含网络 Recon 前范围确认和新增目标独立审批检查点，并覆盖完整渗透主线：信息收集→漏洞分析→审批后最小化验证→后渗透评估（权限确认/提权路径/横向与数据可达性证明）→定级与修复建议素材整理。

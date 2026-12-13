@@ -23,6 +23,8 @@ from typing import Any
 
 import httpx
 
+from core.http_client import lingshu_async_client
+
 from workbench_ctf2_agent import LingshuClient, extract_flag, out, run_lingshu
 
 # 注册/提交/活动/查分都在靶场控制端（任务书 §5/§6/§7）
@@ -314,7 +316,7 @@ async def auto_chain(
 ) -> dict[str, Any]:
     """按入口顺序逐条推进（每个入口一个灵枢会话）。"""
     solved, failed, results = 0, 0, []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(90, connect=30)) as client:
         for entry in (entries or NWPU_ENTRIES):
             if solved + failed >= limit or (stop_event and stop_event.is_set()):
                 break

@@ -13,6 +13,7 @@ http/https 页面截图，产物落盘 Workspace v2 的
 """
 from __future__ import annotations
 
+from core.version import user_agent
 import asyncio
 import json
 import os
@@ -141,6 +142,7 @@ def create_web_screenshot_tool(
             "--disable-gpu",
             "--disable-dev-shm-usage",
             "--hide-scrollbars",
+            f"--user-agent={user_agent()}",
             f"--window-size={width},{height}",
             f"--virtual-time-budget={wait_ms}",
             f"--screenshot={out_path}",

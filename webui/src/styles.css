@@ -40,6 +40,16 @@ html body,html body *,html body *::before,html body *::after{font-family:"PingFa
 .rerun-context b{color:var(--text);font-size:12px}
 .rerun-context small{margin-top:3px;color:var(--dim);font-size:10px;line-height:1.45}
 .rerun-modal .danger-button{display:flex;align-items:center;gap:6px}
+/* 应急响应远程处置凭据（可选折叠项，与任务模式同列） */
+.ssh-auth-block{margin:12px 0;border:1px solid var(--line);border-radius:6px;background:var(--panel2);padding:9px 11px}
+.ssh-auth-block summary{cursor:pointer;font-size:11px;color:var(--text);list-style:none}
+.ssh-auth-block summary::-webkit-details-marker{display:none}
+.ssh-auth-block summary:before{content:"▸ ";color:var(--dim)}
+.ssh-auth-block[open] summary:before{content:"▾ "}
+.ssh-auth-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:9px}
+.ssh-auth-grid label{display:flex;flex-direction:column;gap:3px;font-size:10px;color:var(--dim)}
+.ssh-auth-grid input{width:100%!important}
+.ssh-auth-block>small{display:block;margin-top:8px;color:var(--dim);font-size:10px;line-height:1.5}
 
 .approval-overlay{z-index:1100;backdrop-filter:blur(7px)}
 .approval-modal{position:fixed;z-index:1101;left:50%;top:50%;transform:translate(-50%,-50%);width:min(680px,calc(100vw - 28px));max-height:min(760px,90dvh);display:flex;flex-direction:column;overflow:hidden;border:1px solid color-mix(in srgb,var(--accent) 55%,var(--line));border-radius:12px;background:var(--panel);color:var(--text);box-shadow:0 18px 70px #000a,0 0 32px var(--glow)}
@@ -76,6 +86,11 @@ html body,html body *,html body *::before,html body *::after{font-family:"PingFa
 .approval-plan{display:grid;gap:5px}
 .approval-plan>div{display:flex;align-items:flex-start;gap:7px;padding:6px 8px;background:var(--panel2);font-size:12px}
 .approval-plan svg{flex:0 0 auto;margin-top:2px;color:var(--accent)}
+/* 处置授权：现场补充目标 SSH 凭据 */
+.approval-auth-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.approval-auth-grid label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--dim)}
+.approval-auth-grid input{width:100%!important}
+@media(max-width:520px){.approval-auth-grid{grid-template-columns:1fr}}
 .approval-modal>footer{display:flex;justify-content:flex-end;gap:8px;padding:13px 18px;border-top:1px solid var(--line);background:var(--panel2)}
 .approval-modal>footer button{display:flex;align-items:center;justify-content:center;gap:5px;border-radius:6px;padding:8px 13px;font-size:12px;font-weight:700}
 .approval-modal>footer button:disabled{opacity:.55;cursor:wait}
@@ -578,7 +593,22 @@ html{font-size:16px}body,button,input,textarea,select{font-family:Inter,-apple-s
 .hypothesis-focus>footer{display:flex;flex-wrap:wrap;gap:5px 9px;margin-top:7px;color:var(--dim);font:8px ui-monospace,SFMono-Regular,Menlo,monospace}
 .hypothesis-focus.supported,.hypothesis-focus.confirmed{border-left-color:var(--orchestrator);background:color-mix(in srgb,var(--orchestrator) 7%,transparent)}.hypothesis-focus.supported>header em,.hypothesis-focus.confirmed>header em{color:var(--orchestrator)}
 .hypothesis-focus.weakened{border-left-color:var(--accent);background:var(--soft-red)}.hypothesis-focus.weakened>header em{color:var(--accent)}
-.hypothesis-empty{margin-top:8px;padding:9px;border:1px dashed var(--line);color:var(--dim)}.hypothesis-empty b,.hypothesis-empty span{display:block;font-size:9px}.hypothesis-empty span{margin-top:3px;line-height:1.45}.spin{animation:tooling-spin .8s linear infinite}@keyframes tooling-spin{to{transform:rotate(360deg)}}
+.hypothesis-empty{margin-top:8px;padding:9px;border:1px dashed var(--line);color:var(--dim)}.hypothesis-empty b,.hypothesis-empty span{display:block;font-size:9px}.hypothesis-empty span{margin-top:3px;line-height:1.45}
+/* 控制台任务态势：应急响应处置授权（只读，授权在创建任务时确认） */
+.containment-status{margin-top:8px;padding:8px 9px;border:1px solid var(--line);border-left:3px solid var(--dim);border-radius:5px;background:var(--panel2)}
+.containment-status>header{display:flex;align-items:center;gap:6px;font-size:9px;color:var(--dim);letter-spacing:.4px}
+.containment-status>header em{margin-left:auto;font-style:normal;font-size:9px;padding:1px 5px;border-radius:8px;background:var(--line2);color:var(--dim)}
+.containment-status>header em.on{background:color-mix(in srgb,var(--orchestrator) 16%,transparent);color:var(--orchestrator)}
+.containment-status>p{margin:5px 0 0;font-size:9px;line-height:1.5;color:var(--dim)}
+.containment-status>small{display:block;margin-top:4px;font-size:9px;color:var(--recon)}
+.containment-actions-mini{display:grid;gap:3px;margin-top:6px}
+.containment-actions-mini>div{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:6px;align-items:center;padding:3px 5px;border-radius:4px;background:var(--bg);font-size:9px}
+.containment-actions-mini code{color:var(--accent);font-size:9px}
+.containment-actions-mini span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.containment-actions-mini em{font-style:normal;font-size:8px;padding:1px 4px;border-radius:6px;background:var(--line2);color:var(--dim)}
+.containment-actions-mini em.ok{background:color-mix(in srgb,var(--orchestrator) 16%,transparent);color:var(--orchestrator)}
+.containment-actions-mini em.bad{background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent)}
+.containment-actions-mini small{font-size:8px;color:var(--dim)}.spin{animation:tooling-spin .8s linear infinite}@keyframes tooling-spin{to{transform:rotate(360deg)}}
 @media(min-width:1021px){.intel-grid .status-card .radar{width:82px;height:82px;margin:7px auto 2px;background-size:auto}.intel-grid .status-card .radar b{font-size:8px}}
 @media(max-width:700px){.mission-strip{min-height:54px}.mission-context-trigger{-webkit-line-clamp:2}.mission-context-modal{max-height:88vh;padding:16px}.mission-context-block pre{max-height:28vh}}
 .python-package-search{position:relative;display:block;color:var(--dim)}.python-package-search svg{position:absolute;left:8px;top:8px}.python-package-search input{width:100%;padding:7px 8px 7px 27px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--text);font-size:10px;outline:none}.python-package-search input:focus{border-color:var(--accent)}
@@ -839,6 +869,10 @@ html{font-size:16px}body,button,input,textarea,select{font-family:Inter,-apple-s
 .report-card{border:1px solid var(--line);background:var(--panel);border-radius:8px;overflow:hidden}
 .report-card>header{padding:9px 12px;background:var(--panel2);font-size:11px;font-weight:800;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px}
 .report-card>header span{margin-left:auto;color:var(--dim);font-weight:400}
+/* 处置通道明细：命令/回滚可能很长，限宽换行避免撑破表格 */
+.containment-table td{vertical-align:top}
+.containment-table code.containment-cmd{display:block;max-width:420px;white-space:pre-wrap;overflow-wrap:anywhere}
+.containment-table td small.muted{color:var(--dim);font-size:9px;display:block;margin-top:2px}
 /* 发现与报告页的 PDF 内嵌预览（Blob URL + iframe，高度与原正文预览一致） */
 .report-pdf{display:block;width:100%;height:520px;border:0;background:var(--panel2)}
 .report-empty{padding:12px}

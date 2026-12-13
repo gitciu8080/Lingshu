@@ -7,6 +7,7 @@ Markdown 产物：支持独占一行的 ``---`` 分页语义、``![alt](src)`` �
 """
 from __future__ import annotations
 
+from core.version import user_agent
 import ipaddress
 import logging
 import os
@@ -85,7 +86,7 @@ def _download_remote_image(src: str) -> Path | None:
         opener = urllib.request.build_opener(_NoRedirectHandler())
         request = urllib.request.Request(
             src,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; Lingshu/2.0; +report-generator)"},
+            headers={"User-Agent": f"Mozilla/5.0 (compatible; {user_agent()}; +report-generator)"},
         )
         with opener.open(request, timeout=15) as response:
             data = response.read(4 * 1024 * 1024)  # 上限 4MB

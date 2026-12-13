@@ -14,6 +14,7 @@ from Tools.AgenticMemory import (
     extract_lessons,
     save_mission,
 )
+from core.version import user_agent, user_agent_compat
 from core.TaskState import (
     _ALLOWED_TRANSITIONS,
     EndpointRecord,
@@ -89,6 +90,16 @@ _POST_EXPLOITATION_TRIGGERS = ("flag", "post", "提权", "后渗透", "横向")
 # IR 阶段推进判词（incident_response 专属；由 dispatch 报告/目标文本命中）
 _IR_CONTAINMENT_TRIGGERS = ("遏制", "containment", "隔离", "断网", "封禁", "封堵")
 _IR_ERADICATION_TRIGGERS = ("根除", "eradication", "清除后门", "清除恶意", "删除持久化")
+def recon_should_skip_phase(mission: MissionState) -> bool:
+    """应急响应轨道内的补侦不得迁移到 RECON。
+
+    IR 四阶段没有到 `recon` 的合法边，此前无条件 transition 会抛
+    「非法状态迁移: ir_identification -> recon」（6962/5b26/d75c 均发生），
+    导致进入 IR 后无法再补侦日志/主机证据。
+    """
+    return str(getattr(mission, "mission_mode", "") or "") == "incident_response"
+
+
 _IR_RECOVERY_TRIGGERS = ("恢复", "recovery", "加固", "复查", "复测", "确认无残留")
 
 _IR_PHASES = {
@@ -286,7 +297,35 @@ def create_orchestrator_agent(
         target_kind = str((mission.target_spec or {}).get("kind") or "")
         has_http_evidence = any(signal.category == "web" for signal in result.signals)
         web_guard = bool(mission.authorized and target_kind == "network" and has_http_evidence)
-        if web_guard:
+        # 应急响应例外：IR 主线是入侵排查，Web 只是入口面，不得覆盖主分类
+        is_ir_mission = str(mission.mission_mode or "") == "incident_response"
+        if web_guard and is_ir_mission:
+            candidate = result.candidate
+            preserved_primary = (
+                previous.primary if previous.primary in {"ir", "forensics"} else "ir"
+            )
+            secondary = [
+                item for item in [candidate.primary, *candidate.secondary]
+                if item not in {preserved_primary, "unknown"}
+            ]
+            result.candidate = CategoryDecision(
+                primary=preserved_primary,
+                secondary=list(dict.fromkeys(secondary)),
+                confidence=candidate.confidence,
+                scores=dict(candidate.scores),
+                evidence=[
+                    *candidate.evidence,
+                    "分类护栏(IR): 已确认 HTTP/HTTPS，但应急响应主线保留为 "
+                    f"{preserved_primary}；web 仅作入口面辅分类",
+                ],
+                stage="post_recon",
+            )
+            result.accepted = True
+            result.reason = (
+                "IR 任务应用 Web 护栏例外：主分类保留 "
+                f"{preserved_primary}，HTTP 面降为辅分类"
+            )
+        elif web_guard:
             candidate = result.candidate
             secondary = [
                 item for item in [candidate.primary, *candidate.secondary]
@@ -459,8 +498,17 @@ def create_orchestrator_agent(
         )
         # post_exploitation 中的本地补侦不回退任务阶段，避免完成 Recon 后
         # 远程 Attack 因阶段变成 RECON 而被错误拒绝。
+        # 应急响应同理：IR 轨道没有到 RECON 的合法边，此前无条件 transition 会抛
+        # 「非法状态迁移: ir_identification -> recon」（6962/5b26/d75c 均实际发生），
+        # 导致进入 IR 后再也无法补侦日志/主机证据。
         if mission.phase != Phase.RECON and mission.phase != Phase.POST_EXPLOITATION:
-            mission.transition(Phase.RECON, f"需要补充侦察: {focus}")
+            if recon_should_skip_phase(mission):
+                mission.record(
+                    "Orchestrator", "recon_in_ir_track", focus=focus,
+                    phase=mission.phase.value,
+                )
+            else:
+                mission.transition(Phase.RECON, f"需要补充侦察: {focus}")
         mission.record("Orchestrator", "dispatch_recon", focus=focus, route=route, selected_agent=selected_recon.name)
         store.checkpoint(mission, "recon_dispatch_before")
         try:
@@ -910,7 +958,7 @@ def create_orchestrator_agent(
                 )
         # 应急响应：从报告确定性提取 IOC（外部 IP/域名/哈希）为独立事实
         if mission.mission_mode == "incident_response":
-            iocs = extract_iocs(report)
+            iocs = extract_iocs(report, allow_private=True)
             for ioc in iocs[:10]:
                 mission.add_fact(
                     f"IOC[{ioc['type']}]: {ioc['value']}",
@@ -1913,6 +1961,7 @@ def create_orchestrator_agent(
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
+            "User-Agent": user_agent(),
         }
         url = f"{api_base}/skill/agent/arena/attempt/{attempt_id}/submit/"
         try:
@@ -2008,8 +2057,8 @@ def create_orchestrator_agent(
         headers = {
             "X-Agent-AccessKey": access_key,
             "Content-Type": "application/json",
-            # 平台 WAF 拦截 python-httpx 默认 UA
-            "User-Agent": "curl/8.5.0",
+            # 平台 WAF 拦截 python-httpx 默认 UA；保留 curl 子串并带上灵枢标识
+            "User-Agent": user_agent_compat("curl/8.5.0"),
         }
         url = f"{api_base}/slab-match/api/v1/agent/answer-panel/answer"
         try:
@@ -2314,116 +2363,17 @@ def create_orchestrator_agent(
 
     tools.append(AllowedFunctionTool(dispatch_task, is_concurrency_safe=False))
 
+    # ── 处置通道（IR）：与快速模式共用同一个工具工厂 ──
+    # 工具存在 ≠ 可用：动作层还会校验创建任务时的处置授权与载体（远程/本机）。
     if mode == "incident_response":
-        from Tools import Containment as _containment
+        from Tools.ContainmentTool import create_containment_tools
 
-        async def contain_preview(kind: str, target: str) -> str:
-            """预览一个处置动作：返回将执行的命令、回滚命令与可逆性（不执行）。
-
-            Args:
-                kind: block_ip / unblock_ip / quarantine_file / restore_file / kill_process
-                target: IP 地址、绝对文件路径或 PID
-            """
-            try:
-                plan = _containment.preview(kind, target)
-            except _containment.ContainmentError as exc:
-                return f"[处置预览失败] {exc}"
-            lines = [
-                f"[处置预览] {plan['summary']}",
-                f"- 目标：{plan['target']}",
-                f"- 将执行：{plan['command']}",
-                f"- 回滚命令：{plan['rollback'] or '（无，不可逆）'}",
-                f"- 可逆：{'是' if plan['reversible'] else '否'}",
-            ]
-            if plan.get("note"):
-                lines.append(f"- 说明：{plan['note']}")
-            lines.append(
-                "执行需要操作员在控制台授权处置（Agent 无法自行授权）；"
-                "未授权时 contain_apply 会被拒绝。"
-            )
-            return "\n".join(lines)
-
-        async def contain_apply(kind: str, target: str) -> str:
-            """执行一个已预览的处置动作；需要操作员先授权处置。
-
-            Args:
-                kind: 与 contain_preview 相同
-                target: 与 contain_preview 相同
-            """
-            try:
-                plan = _containment.build_plan(kind, target)
-                # 封禁类动作只对"授权范围内"或"已登记的攻击者基础设施"生效，
-                # 防止模型拿任意公网 IP 去改本机防火墙。
-                if plan.kind in {"block_ip", "unblock_ip"} and not (
-                    scope_registry is not None
-                    and (
-                        scope_registry.is_ip_allowed(plan.target)
-                        or scope_registry.is_observer(plan.target)
-                    )
-                ):
-                    return (
-                        f"[处置被拒] {plan.target} 既不在授权范围内、也未登记为观测对象。"
-                        "IR 任务里攻击者 IP 会随 IOC 抽取自动登记；其他情况请先走范围审批。"
-                    )
-                result = await _containment.execute_plan(
-                    plan,
-                    approved=(
-                        bool(mission.containment_approved)
-                        or _containment.has_consent(mission.session_id)
-                    ),
-                )
-            except _containment.ContainmentError as exc:
-                return f"[处置被拒] {exc}"
-            record = {
-                "kind": plan.kind,
-                "target": plan.target,
-                "command": plan.command,
-                "rollback": plan.rollback,
-                "reversible": plan.reversible,
-                "result": result,
-            }
-            mission.containment_actions.append(record)
-            mission.record(
-                "Orchestrator", "containment_applied",
-                kind=plan.kind, target=plan.target,
-                returncode=result.get("returncode"),
-            )
-            store.checkpoint(mission, "containment_applied")
-            return (
-                f"[处置已执行] {plan.kind} → {plan.target}\n"
-                f"命令：{plan.command}\n"
-                f"返回码：{result.get('returncode')}"
-                + (f"\n回滚：contain_revert（或 {plan.rollback}）" if plan.rollback else "")
-            )
-
-        async def contain_revert(kind: str, target: str) -> str:
-            """回滚最近一次同类处置动作（按记录顺序倒序查找）。
-
-            Args:
-                kind: 与 contain_preview 相同
-                target: 与 contain_preview 相同
-            """
-            for record in reversed(mission.containment_actions):
-                if record.get("kind") != kind or record.get("target") != target:
-                    continue
-                rollback = str(record.get("rollback") or "")
-                if not rollback:
-                    return "[处置回滚失败] 该动作没有回滚命令（不可逆）。"
-                result = await _containment.run_command(rollback)
-                mission.record(
-                    "Orchestrator", "containment_reverted",
-                    kind=kind, target=target,
-                    returncode=result.get("returncode"),
-                )
-                store.checkpoint(mission, "containment_reverted")
-                return (
-                    f"[处置已回滚] {kind} → {target}\n"
-                    f"命令：{rollback}\n返回码：{result.get('returncode')}"
-                )
-            return "[处置回滚失败] 没有找到匹配的处置记录。"
-
-        for _tool in (contain_preview, contain_apply, contain_revert):
-            tools.append(AllowedFunctionTool(_tool, is_concurrency_safe=False))
+        tools.extend(create_containment_tools(
+            mission=mission,
+            store=store,
+            scope_registry=scope_registry,
+            event_callback=event_callback,
+        ))
 
     # ── C2 作战通道（M4）：与快速模式共用同一个工具工厂 ──
     # 只在进攻类任务模式注册；IR/等保不提供。工具存在 ≠ 可用：动作层还会

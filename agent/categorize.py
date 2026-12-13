@@ -686,7 +686,15 @@ _DOMAIN_RE = re.compile(
 _IOC_IP_EXCLUDE = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
 
 
-def extract_iocs(report: str, *, limit: int = 20) -> list[dict]:
+def extract_iocs(
+    report: str, *, limit: int = 20, allow_private: bool = False,
+) -> list[dict]:
+    """从报告中抽取 IOC。
+
+    ``allow_private``：应急响应的攻击者常来自内网（横向移动），默认排除私网
+    会让 IR 任务永远凑不出 IOC 事实；IR 调用方传 True，并在登记 observer 时
+    标注 attacker-infra（只登记、不授予出网）。
+    """
     """从专家报告文本提取 IOC（域名/IP/哈希），确定性正则不调 LLM。
 
     返回 [{type, value}]，去重、排除本机/内网地址，最多 limit 条。
@@ -715,7 +723,9 @@ def extract_iocs(report: str, *, limit: int = 20) -> list[dict]:
             _push("md5", match.group(0))
     for match in _IPV4_RE.finditer(report):
         value = match.group(0)
-        if value in _IOC_IP_EXCLUDE or value.startswith(("10.", "192.168.", "172.")):
+        if value in _IOC_IP_EXCLUDE:
+            continue
+        if not allow_private and value.startswith(("10.", "192.168.", "172.")):
             continue
         _push("ip", value)
     for match in _DOMAIN_RE.finditer(report):

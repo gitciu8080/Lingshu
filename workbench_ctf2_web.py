@@ -29,6 +29,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+
+from core.http_client import lingshu_async_client
+from core.version import user_agent
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
@@ -377,7 +380,7 @@ async def run_job(job: Job) -> None:
     lingshu = make_lingshu(cfg)
     try:
         await ensure_lingshu(cfg, lingshu)
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
             result = await solve_challenge(
                 ctf2, client, cfg.ctf2_token, lingshu,
                 args_like(cfg, job.challenge_id, no_submit=no_submit),
@@ -420,7 +423,7 @@ async def run_auto() -> None:
     lingshu = make_lingshu(cfg)
     try:
         await ensure_lingshu(cfg, lingshu)
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
             while not auto.stop_event.is_set() and auto.solved + auto.failed < auto.limit:
                 try:
                     items = await ctf2.next_challenges(
@@ -571,7 +574,7 @@ async def agent_snapshot(cfg: Config) -> dict[str, Any]:
     if cache["data"] and time.time() - cache["at"] < 30:
         return cache["data"]
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=15)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(30, connect=15)) as client:
             me = await make_ctf2(cfg).whoami(client, cfg.ctf2_token)
         cache["data"] = me
         cache["at"] = time.time()
@@ -635,7 +638,7 @@ async def api_challenges(source: str = "all", category: str = "",
                          difficulty: str = "", limit: int = 100):
     cfg = require_config()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
             items = await make_ctf2(cfg).next_challenges(
                 client, cfg.ctf2_token, source=source, category=category,
                 difficulty=difficulty, limit=limit)
@@ -690,7 +693,7 @@ async def api_solve(data: SolveIn):
                    "请等待其完成，或在灵枢会话列表停止该会话后重试")
     resolved = None
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
             resolved = await agent_resolve_item(
                 make_ctf2(cfg), client, cfg.ctf2_token,
                 args_like(cfg, data.challenge_id), data.challenge_id)
@@ -760,7 +763,7 @@ async def api_submit(data: SubmitIn):
     cfg = require_config()
     ctf2 = make_ctf2(cfg)
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
             if data.competition_id and data.stage_id:
                 result = await ctf2.submit_competition_flag(
                     client, cfg.ctf2_token, data.competition_id,
@@ -779,7 +782,7 @@ async def api_submit(data: SubmitIn):
 async def api_note(data: NoteIn):
     cfg = require_config()
     ctf2 = make_ctf2(cfg)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
         ok = await ctf2.log_note(client, cfg.ctf2_token, data.challenge_id,
                                  data.kind, data.content)
     return {"ok": ok}
@@ -795,7 +798,7 @@ async def run_queue() -> None:
     env_retries: dict[str, int] = {}
     try:
         await ensure_lingshu(cfg, lingshu)
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
             while queue["items"] and not queue["stop_event"].is_set():
                 entry = queue["items"][0]
                 queue["current"] = entry["title"]
@@ -930,7 +933,7 @@ async def queue_add(data: QueueAddIn):
     else:
         resolved = None
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=30)) as client:
+            async with lingshu_async_client(timeout=httpx.Timeout(90, connect=30)) as client:
                 resolved = await agent_resolve_item(
                     make_ctf2(cfg), client, cfg.ctf2_token,
                     args_like(cfg, challenge_id), challenge_id)
@@ -1025,7 +1028,7 @@ async def api_envs():
     reg = envs_load()
     out_list = []
     if reg and cfg.ctf2_token:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=15)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(30, connect=15)) as client:
             for cid, info in list(reg.items()):
                 status = "未知"
                 remaining = None
@@ -1051,7 +1054,7 @@ async def api_envs_destroy(data: dict):
     info = reg.get(cid)
     if not info:
         raise HTTPException(status_code=404, detail="该题目不在环境注册表中")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
         await make_ctf2(cfg).destroy_environment(
             client, cfg.ctf2_token, info.get("practice_id") or "", cid)
     reg.pop(cid, None)
@@ -1066,7 +1069,7 @@ async def api_envs_destroy_all():
     cfg = require_config()
     reg = envs_load()
     destroyed, failed = [], []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(90, connect=30)) as client:
         for cid, info in list(reg.items()):
             try:
                 await make_ctf2(cfg).destroy_environment(
@@ -1128,7 +1131,7 @@ async def nss_state_payload(client: httpx.AsyncClient, cfg: Config) -> dict[str,
 @app.get("/api/nss/state")
 async def api_nss_state():
     cfg = require_nss_config()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=15)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(30, connect=15)) as client:
         try:
             payload = await nss_state_payload(client, cfg)
         except NSSCTFError as exc:
@@ -1140,7 +1143,7 @@ async def api_nss_state():
 async def api_nss_next():
     """随机领题（已有未结束题时复用同一道）。"""
     cfg = require_nss_config()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
         try:
             data = await make_nss(cfg).next_challenge(client)
         except (NSSCTFError, PermissionError) as exc:
@@ -1174,7 +1177,7 @@ async def nss_run_job(job: Job, attempt: dict[str, Any]) -> None:
     lingshu = make_lingshu(cfg)
     try:
         await ensure_lingshu(cfg, lingshu)
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
             result = await nss_solve_attempt(
                 lingshu, args_like(cfg, str(attempt.get("id"))),
                 make_nss(cfg), client, attempt, mode=job.mode, on_event=emit)
@@ -1213,7 +1216,7 @@ async def api_nss_solve(data: NssSolveIn):
         raise HTTPException(status_code=409, detail="NSS 挂机运行中，请先停止")
     if any(j.status in {"queued", "running"} for j in nss["jobs"].values()):
         raise HTTPException(status_code=409, detail="已有 NSS 解题任务在运行")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
         try:
             cur = await make_nss(cfg).current(client)
         except (NSSCTFError, PermissionError) as exc:
@@ -1248,7 +1251,7 @@ async def api_nss_submit(data: NssSubmitIn):
     flag = extract_flag(data.flag) or data.flag.strip()
     if not flag:
         raise HTTPException(status_code=400, detail="flag 为空")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
         nss_client = make_nss(cfg)
         try:
             cur = await nss_client.current(client)
@@ -1265,7 +1268,7 @@ async def api_nss_submit(data: NssSubmitIn):
 @app.post("/api/nss/abandon")
 async def api_nss_abandon():
     cfg = require_nss_config()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
         nss_client = make_nss(cfg)
         try:
             cur = await nss_client.current(client)
@@ -1427,7 +1430,7 @@ async def agwars_public_config(client: httpx.AsyncClient) -> dict[str, Any]:
 
 @app.get("/api/agwars/state")
 async def api_agwars_state():
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=15)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(30, connect=15)) as client:
         config = await agwars_public_config(client)
     payload = agwars_snapshot()
     active = config.get("active_hills") or {}
@@ -1462,7 +1465,7 @@ async def api_agwars_register(data: AgWarsRegisterIn):
     if group not in ag.MODEL_GROUPS:
         raise HTTPException(status_code=400,
                             detail=f"model_group 不在支持列表：{', '.join(ag.MODEL_GROUPS)}")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=20)) as client:
         try:
             body = await AgWarsClient().register(
                 client, model_group=group,
@@ -1518,7 +1521,7 @@ async def api_agwars_verify_model():
     """模型验证：challenge → 本方模型作答 → verify（平台据此放行 slot/flag_submit）。"""
     cfg: Config = STATE["config"]
     aw = require_agwars()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=20)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(180, connect=20)) as client:
         try:
             challenge = await aw.model_challenge(client)
             nonce = str(challenge.get("nonce") or "")
@@ -1546,7 +1549,7 @@ class AgWarsHillIn(BaseModel):
 @app.post("/api/agwars/slot/acquire")
 async def api_agwars_slot_acquire(data: AgWarsHillIn):
     aw = require_agwars()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=20)) as client:
         try:
             return await aw.slot_acquire(client, data.hill.strip())
         except AgWarsError as exc:
@@ -1556,7 +1559,7 @@ async def api_agwars_slot_acquire(data: AgWarsHillIn):
 @app.post("/api/agwars/slot/poll")
 async def api_agwars_slot_poll():
     aw = require_agwars()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=15)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(30, connect=15)) as client:
         try:
             return await aw.slot_poll(client)
         except AgWarsError as exc:
@@ -1566,7 +1569,7 @@ async def api_agwars_slot_poll():
 @app.post("/api/agwars/slot/keepalive")
 async def api_agwars_slot_keepalive():
     aw = require_agwars()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=15)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(30, connect=15)) as client:
         try:
             return await aw.slot_keepalive(client)
         except AgWarsError as exc:
@@ -1576,7 +1579,7 @@ async def api_agwars_slot_keepalive():
 @app.post("/api/agwars/slot/release")
 async def api_agwars_slot_release():
     aw = require_agwars()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=15)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(30, connect=15)) as client:
         try:
             return await aw.slot_release(client)
         except AgWarsError as exc:
@@ -1617,7 +1620,7 @@ async def agwars_run_job(job: Job, hill: str, mode: str) -> None:
             proxy_holder["id"] = proxy_id
             return f"{agwars_self_base()}/agwars/proxy/{proxy_id}"
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(90, connect=30)) as client:
             result = await ag_solve_hill(
                 lingshu, args_like(cfg, hill), aw, client, hill,
                 mode=mode, on_event=emit, expose_url_factory=_expose)
@@ -1680,7 +1683,7 @@ async def api_agwars_submit(data: AgWarsFlagIn):
     flag = extract_flag(data.flag) or data.flag.strip()
     if not flag:
         raise HTTPException(status_code=400, detail="flag 为空")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=20)) as client:
         try:
             result = await aw.submit_flag(client, flag)
         except AgWarsError as exc:
@@ -1814,7 +1817,7 @@ async def api_agwars_control(data: AgWarsControlIn):
     """参赛状态控制：暂停 / 恢复 / 弃赛 / 申诉。"""
     aw = require_agwars()
     action = (data.action or "").strip().lower()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=20)) as client:
         try:
             if action == "pause":
                 return await aw.pause(client, hours=max(1, min(72, data.hours)))
@@ -1871,13 +1874,15 @@ async def agwars_proxy(proxy_id: str, rest: str, request: Request):
     aw = AgWarsClient()
     headers = {
         key: value for key, value in request.headers.items()
+        # user-agent 必须剔除：入站是浏览器/调用方的 UA，出站要标记成灵枢
         if key.lower() not in {"host", "content-length", "connection",
-                               "accept-encoding"}
+                               "accept-encoding", "user-agent"}
     }
+    headers["User-Agent"] = user_agent()
     headers["X-Agent-Token"] = aw.token
     headers["X-Trace-Id"] = aw.trace
     body = await request.body()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=20),
+    async with lingshu_async_client(timeout=httpx.Timeout(120, connect=20),
                                  follow_redirects=False) as client:
         response = await client.request(
             request.method, target, headers=headers, content=body or None)
@@ -1918,7 +1923,7 @@ async def api_nwpucat_state(refresh_task: bool = False):
     # 任务书缓存：摘要展示用，避免每次刷新都拉远端
     if refresh_task or not state.get("task"):
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=10)) as client:
+            async with lingshu_async_client(timeout=httpx.Timeout(20, connect=10)) as client:
                 body = await NwpucatClient().task(client)
             text = str(body.get("task") or "")
             state["task"] = {
@@ -1947,7 +1952,7 @@ async def api_nwpucat_register(data: NwpuRegisterIn):
         raise HTTPException(status_code=400, detail="display_name 至少 2 个字符")
     if not code:
         raise HTTPException(status_code=400, detail="join_code 不能为空")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=20)) as client:
         try:
             body = await NwpucatClient().register(
                 client, display_name=name, join_code=code)
@@ -1985,7 +1990,7 @@ async def nwpucat_run_job(job: Job, entry: dict[str, str], mode: str) -> None:
     lingshu = make_lingshu(cfg)
     try:
         await ensure_lingshu(cfg, lingshu)
-        async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(90, connect=30)) as client:
             result = await nw_solve_entry(
                 lingshu, args_like(cfg, entry["name"]),
                 NwpucatClient(), client, entry, mode=mode, on_event=emit)
@@ -2055,7 +2060,7 @@ async def api_nwpucat_submit(data: NwpuFlagIn):
     flag = extract_flag(data.flag) or data.flag.strip()
     if not flag:
         raise HTTPException(status_code=400, detail="flag 为空")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=20)) as client:
         try:
             result = await NwpucatClient().submit(client, flag)
         except NwpuError as exc:
@@ -2175,7 +2180,7 @@ async def api_nwpucat_auto_stop():
 async def api_nwpucat_me():
     if not nw_credentials_brief().get("registered"):
         raise HTTPException(status_code=400, detail="尚未注册")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(40, connect=15)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(40, connect=15)) as client:
         try:
             return await NwpucatClient().me(client)
         except NwpuError as exc:

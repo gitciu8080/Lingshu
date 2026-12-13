@@ -16,6 +16,7 @@ from urllib.parse import quote
 import httpx
 
 from core.intel_config import INTEL_PLATFORMS, get_intel_keys
+from core.version import user_agent
 from Tools.tooling import AllowedFunctionTool
 
 _WORKDIR = Path(__file__).resolve().parent / "WorkDir" / "asset-intel"
@@ -244,7 +245,10 @@ def create_intel_search_tool(owner_id: int | None) -> AllowedFunctionTool:
             紧凑结果表格文本。注意：结果地址不在授权范围内，不得访问；
             要测试须由 Orchestrator 提请范围审批。
         """
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20)) as client:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(60, connect=20),
+            headers={"User-Agent": user_agent()},
+        ) as client:
             text, rows, artifact = await intel_search(
                 client, owner_id, platform, query, size)
         suffix = f"（结果 JSON: {artifact}）" if artifact else ""

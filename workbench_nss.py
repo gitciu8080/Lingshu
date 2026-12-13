@@ -41,6 +41,8 @@ from typing import Any
 
 import httpx
 
+from core.http_client import lingshu_async_client
+
 # ── NSSCTF Agent Arena API ──
 NSS_API_BASE = "https://www.nssctf.cn/api"
 
@@ -256,7 +258,7 @@ async def _prepare_target(
 
 async def _login(api_url: str, username: str, password: str) -> str:
     """登录灵枢 Web 后端，返回 Bearer token。"""
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         resp = await client.post(
             f"{api_url}/auth/login",
             json={"username": username, "password": password},
@@ -269,7 +271,7 @@ async def _login(api_url: str, username: str, password: str) -> str:
 async def _enabled_model_providers(api_url: str, token: str) -> set[str]:
     """读取 Web 管理中启用的模型 Provider，避免创建任务后才发现配置无效。"""
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         resp = await client.get(
             f"{api_url}/api/model-providers",
             headers=headers,
@@ -294,7 +296,7 @@ async def _start_session(
 ) -> dict:
     """通过 /api/session/start 创建会话，返回 {session_id, ...}。"""
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with lingshu_async_client(timeout=60.0) as client:
         resp = await client.post(
             f"{api_url}/api/session/start",
             headers=headers,
@@ -315,7 +317,7 @@ async def _start_session(
 async def _send_message(api_url: str, token: str, session_id: str, content: str) -> dict:
     """向会话发送用户消息（审批决策 / 运行时指令）。"""
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         resp = await client.post(
             f"{api_url}/api/session/{session_id}/message",
             headers=headers,
@@ -332,7 +334,7 @@ async def _cancel_session(api_url: str, token: str, session_id: str) -> dict:
     404 表示会话不存在或已彻底结束。两者都不视为错误。
     """
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=90.0) as client:
+    async with lingshu_async_client(timeout=90.0) as client:
         resp = await client.post(
             f"{api_url}/api/session/{session_id}/cancel", headers=headers,
         )
@@ -345,7 +347,7 @@ async def _cancel_session(api_url: str, token: str, session_id: str) -> dict:
 async def _get_session_detail(api_url: str, token: str, session_id: str) -> dict:
     """获取会话详情（含 flag / phase / target_info）。"""
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         resp = await client.get(f"{api_url}/api/session/{session_id}", headers=headers)
         resp.raise_for_status()
         return resp.json()
@@ -368,7 +370,7 @@ async def _stream_events(
     }
     print(f"[workbench] 已创建 Web 会话 {session_id}，开始订阅攻击流程...\n")
     deadline = asyncio.get_event_loop().time() + timeout
-    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout + 30.0, connect=30.0)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(timeout + 30.0, connect=30.0)) as client:
         async with client.stream(
             "GET", f"{api_url}/api/session/{session_id}/stream",
             headers=headers,
@@ -881,7 +883,7 @@ async def main() -> None:
     failed = 0
     round_i = 0
     timeout_cfg = httpx.Timeout(180.0, connect=30.0)
-    async with httpx.AsyncClient(timeout=timeout_cfg) as nss_client:
+    async with lingshu_async_client(timeout=timeout_cfg) as nss_client:
         while args.loop or round_i < args.rounds:
             round_i += 1
             label = f"第 {round_i} 轮" if args.loop else f"第 {round_i}/{args.rounds} 轮"

@@ -55,6 +55,9 @@ from typing import Any
 
 import httpx
 
+from core.http_client import lingshu_async_client
+from core.version import user_agent, user_agent_compat
+
 
 # ── 灵枢 Web 后端 ──
 DEFAULT_API_URL = os.environ.get("LINGSHU_API_URL", "http://localhost:8080")
@@ -177,7 +180,7 @@ async def _slab_request(
     headers = {
         "X-Agent-AccessKey": access_key,
         "Content-Type": "application/json",
-        "User-Agent": "curl/8.5.0",
+        "User-Agent": user_agent_compat("curl/8.5.0"),
     }
     resp = await client.request(
         method, f"{SLAB_API_BASE}{path}", headers=headers, json=payload,
@@ -313,7 +316,7 @@ async def _download_slab_annex(
         return None
     raw_name = _annex_name(annex, index)
     dest = workdir / (Path(raw_name).name or f"annex_{index}")
-    headers = {"X-Agent-AccessKey": access_key, "User-Agent": "curl/8.5.0"}
+    headers = {"X-Agent-AccessKey": access_key, "User-Agent": user_agent_compat("curl/8.5.0")}
     try:
         async with client.stream("GET", url, headers=headers) as resp:
             if resp.status_code in (401, 403):
@@ -527,7 +530,7 @@ async def _prepare_slab_target(
 
 async def _login(api_url: str, username: str, password: str) -> str:
     """登录灵枢 Web 后端，返回 Bearer token。"""
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         resp = await client.post(
             f"{api_url}/auth/login",
             json={"username": username, "password": password},
@@ -540,7 +543,7 @@ async def _login(api_url: str, username: str, password: str) -> str:
 async def _enabled_model_providers(api_url: str, token: str) -> set[str]:
     """读取 Web 管理中启用的模型 Provider，启动解题前快速校验。"""
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         resp = await client.get(f"{api_url}/api/model-providers", headers=headers)
         resp.raise_for_status()
         return {
@@ -574,7 +577,7 @@ async def _start_session(
         "model": model,
         "slab_context": safe_slab,
     })
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with lingshu_async_client(timeout=60.0) as client:
         resp = await client.post(
             f"{api_url}/api/session/start",
             headers=headers,
@@ -593,7 +596,7 @@ async def _start_session(
 async def _send_message(api_url: str, token: str, session_id: str, content: str) -> dict:
     """向会话发送用户消息（审批决策 / 运行时指令）。"""
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         resp = await client.post(
             f"{api_url}/api/session/{session_id}/message",
             headers=headers,
@@ -606,7 +609,7 @@ async def _send_message(api_url: str, token: str, session_id: str, content: str)
 async def _get_session_detail(api_url: str, token: str, session_id: str) -> dict:
     """获取会话详情（含 flag / phase / target_info）。"""
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with lingshu_async_client(timeout=30.0) as client:
         resp = await client.get(f"{api_url}/api/session/{session_id}", headers=headers)
         resp.raise_for_status()
         return resp.json()
@@ -629,7 +632,7 @@ async def _stream_events(
     }
     print(f"[workbench] 已创建 Web 会话 {session_id}，开始订阅攻击流程...\n")
     deadline = asyncio.get_event_loop().time() + timeout
-    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout + 30.0, connect=30.0)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(timeout + 30.0, connect=30.0)) as client:
         async with client.stream(
             "GET", f"{api_url}/api/session/{session_id}/stream",
             headers=headers,
@@ -1138,7 +1141,7 @@ async def _slab_workbench_main(args: argparse.Namespace) -> None:
     concurrency = max(1, args.concurrency)
     exercise_ids = _parse_exercise_ids(args.exercise_id)
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=30.0)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(180.0, connect=30.0)) as client:
         # ── 指定题目：处理完即结束（忽略 rounds/loop） ──
         if exercise_ids:
             if args.loop:
@@ -1204,7 +1207,7 @@ async def _slab_manual(args: argparse.Namespace) -> None:
     _apply_slab_host(args.host)
     print(f"[slab] 平台: {SLAB_API_BASE} | AccessKey: {_mask_token(args.access_key)}")
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with lingshu_async_client(timeout=60.0) as client:
         cmd = args.cmd
         try:
             if cmd == "match-info":

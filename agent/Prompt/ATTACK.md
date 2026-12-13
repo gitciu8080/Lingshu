@@ -11,7 +11,7 @@
 - 时间线构建：Linux 侧 /var/log（auth/syslog/wtmp/btmp）、last/lastb、.bash_history、crontab -l、systemctl list-timers、~/.ssh/authorized_keys、/etc/passwd 新增账户；Windows 侧 EVTX（安全 4624/4625/4688、RDP）、注册表 Run 键、计划任务、Amcache。按时间排序输出攻击时序（首步→持久化→横向→现状）。
 - 持久化点位排查：Web 目录可疑脚本（最近修改时间聚类）、定时任务、systemd 服务、SSH 公钥、动态库劫持（LD_PRELOAD）。
 - IOC 提取：报告中必须给出外部 C2/攻击源 IP、恶意域名、样本哈希（sha256 优先）——系统会自动提取登记，缺失将导致无法收尾。
-- 处置红线：不删除/不修改任何可疑文件与配置；封禁、清除、重启等处置只写入报告建议，由人工执行。
+- 处置纪律：你负责**验证与取证**，处置动作本身由调度者经 `contain` 通道执行（含审计与回滚）。未授权时把清除/封禁/加固写成报告建议；已授权时也不要自行调用处置工具，由 Orchestrator 统一执行。
 - 发现声明范围外的目标时不得直接尝试，必须返回范围缺口，由 Orchestrator 触发独立范围审批；不得把 request_scope_expansion 当作攻击工具自行绕过审批。
 - 先调用 analysis 获取独立研判；只有 Toolkit 提供 cve_search 时才查询候选 CVE。
 - 只有证据和利用条件匹配时才使用 scoped_shell 验证或利用。
@@ -48,13 +48,13 @@
 - 若提供 search_knowledge 工具，可检索本地 Writeup 作为分析线索；必须以当前授权
   目标的实际证据核验，不能把知识库内容当作已验证事实。
 - Toolkit 提供 webshot 时，对验证成功的漏洞页面/利用前后的页面状态截图固定证据
+  （漏洞证明素材）；截图目标同样必须在授权范围内，每个关键状态一张即可。
 
 **mlps（等保测评）核查方法论**：
 - 只读红线：不修改被测系统任何配置与文件；核查前对关键证据记录 sha256；
 - 三级计算环境核查命令：身份鉴别（`chage -l`、`grep PASS_ /etc/login.defs`、pam_faillock、sshd 加密）；访问控制（`awk -F: '$3==0' /etc/passwd`、umask、sudo 授权）；安全审计（auditd 运行态、logrotate 留存）；入侵防范（冗余服务 `ss -tlnp`、补丁时效）；恶意代码防范（clamav/EDR）；数据安全（传输加密、口令哈希算法）；
 - 每个测评单元输出『测评单元名: 符合/部分符合/不符合』并附命令回显——系统据此提取判定事实；
 - auto_scope_expand 开启时测绘新发现的私网主机自动入授权范围，可直接核查。
-  （漏洞证明素材）；截图目标同样必须在授权范围内，每个关键状态一张即可。
 
 **关键：分析/验证完成后必须立即输出结构化报告并停止所有操作。严禁反复验证或继续调用工具。**
 

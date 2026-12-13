@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from core.version import get_version, user_agent, user_agent_compat
 from core.auth import (
     get_current_user,
     create_user,
@@ -619,35 +620,42 @@ def _make_session_callback(session_id: str, ctx: SessionContext):
             ctx.pending_approval_request = dict(payload)
             requested_at = datetime.now().astimezone().isoformat()
             approval_type = str(payload.get("approval_type") or (payload.get("scan_summary") or {}).get("approval_type") or "exploitation")
-            pending_field = "pending_scope_approval" if approval_type == "scope" else "pending_exploitation_approval"
-            persistence_operations.append(session_update_operation(
-                session_id,
-                pending_approval=json.dumps(payload, ensure_ascii=False),
-                **{pending_field: json.dumps(payload, ensure_ascii=False)},
-                **({
-                    "scope_approval_status": "pending",
-                    "scope_approval_decision": "",
-                    "scope_approval_requested_at": requested_at,
-                    "scope_approval_resolved_at": "",
-                } if approval_type == "scope" else {
-                    "approval_status": "pending",
-                    "approval_decision": "",
-                    "approval_requested_at": requested_at,
-                    "approval_resolved_at": "",
-                }),
-            ))
-            if approval_type == "scope":
-                persistence_operations.append(target_info_operation(session_id, {
-                    "scope_approval_status": "pending",
-                    "scope_approval_request": payload.get("scan_summary", {}).get("scope_request", {}),
-                }))
+            if approval_type == "containment":
+                # 处置授权不改 exploitation 状态：只登记待审批请求
+                persistence_operations.append(session_update_operation(
+                    session_id,
+                    pending_approval=json.dumps(payload, ensure_ascii=False),
+                ))
             else:
-                persistence_operations.append(target_info_operation(session_id, {
-                    "exploitation_approval_status": "pending",
-                    "exploitation_approval_decision": "",
-                    "exploitation_approval_requested_at": requested_at,
-                    "exploitation_approval_resolved_at": "",
-                }))
+                pending_field = "pending_scope_approval" if approval_type == "scope" else "pending_exploitation_approval"
+                persistence_operations.append(session_update_operation(
+                    session_id,
+                    pending_approval=json.dumps(payload, ensure_ascii=False),
+                    **{pending_field: json.dumps(payload, ensure_ascii=False)},
+                    **({
+                        "scope_approval_status": "pending",
+                        "scope_approval_decision": "",
+                        "scope_approval_requested_at": requested_at,
+                        "scope_approval_resolved_at": "",
+                    } if approval_type == "scope" else {
+                        "approval_status": "pending",
+                        "approval_decision": "",
+                        "approval_requested_at": requested_at,
+                        "approval_resolved_at": "",
+                    }),
+                ))
+                if approval_type == "scope":
+                    persistence_operations.append(target_info_operation(session_id, {
+                        "scope_approval_status": "pending",
+                        "scope_approval_request": payload.get("scan_summary", {}).get("scope_request", {}),
+                    }))
+                else:
+                    persistence_operations.append(target_info_operation(session_id, {
+                        "exploitation_approval_status": "pending",
+                        "exploitation_approval_decision": "",
+                        "exploitation_approval_requested_at": requested_at,
+                        "exploitation_approval_resolved_at": "",
+                    }))
         elif event_type == "approval_resolved":
             ctx.approval_decision_submitted = True
             ctx.pending_approval_request = None
@@ -658,7 +666,11 @@ def _make_session_callback(session_id: str, ctx: SessionContext):
             )
             resolved_at = datetime.now().astimezone().isoformat()
             approval_type = str(payload.get("approval_type") or (payload.get("scan_summary") or {}).get("approval_type") or "exploitation")
-            if approval_type == "scope":
+            if approval_type == "containment":
+                persistence_operations.append(session_update_operation(
+                    session_id, pending_approval=None,
+                ))
+            elif approval_type == "scope":
                 persistence_operations.append(session_update_operation(
                     session_id, pending_approval=None,
                     pending_scope_approval=None,
@@ -953,7 +965,9 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
                            token_soft_budget: int = 0,
                            mission_mode: str = "",
                            auto_scope_expand: bool = False,
-                           c2_approved: bool = False):
+                           c2_approved: bool = False,
+                           containment_approved: bool | None = None,
+                           target_auth: dict | None = None):
     """运行任务并处理清理逻辑。"""
     status_val = "failed"
     phase = "initializing"
@@ -1005,6 +1019,8 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
             mission_mode=mission_mode,
             auto_scope_expand=auto_scope_expand,
             c2_approved=c2_approved,
+            containment_approved=containment_approved,
+            target_auth=target_auth,
             existing_runtime=existing_runtime,
             keep_runtime=_RESIDENT_SESSIONS,
             runtime_sink=runtime_sink,
@@ -1357,7 +1373,7 @@ async def _app_lifespan(_: FastAPI):
 app = FastAPI(
     title="灵枢 Lingshu — Web 控制台",
     description="多智能体授权安全测试系统前端 API",
-    version="0.5.0",
+    version=get_version(),
     lifespan=_app_lifespan,
 )
 
@@ -1667,10 +1683,21 @@ class MissionStartRequest(BaseModel):
         default=False,
         description="创建任务时授权 C2 持久控制（标准与快速模式均生效；创建后不可在作战台补授权，需 msfrpcd 已配置）",
     )
+    containment_approved: bool | None = Field(
+        default=None,
+        description="创建任务时授权处置（应急响应默认开启）：允许 Agent 在封闭动作目录内"
+                    "执行清除/加固/封禁等动作。未显式传值时按任务模式推断"
+                    "（incident_response=true，其余=false）。",
+    )
     mission_mode: str | None = Field(
         default=None,
         pattern="^(ctf|incident_response|authorized_pentest|hybrid_taskbook|mlps)$",
         description="任务模式（可选）：显式指定后跳过 goal 文本推断。incident_response=应急响应（本地取证/日志/镜像分析）",
+    )
+    target_auth: dict | None = Field(
+        default=None,
+        description="远程处置凭据（应急响应可选）：{host,user,password,port,key_path}；"
+                    "host 必须等于任务目标，仅用于 contain_apply 的 SSH 执行",
     )
     fast_summary: bool = Field(
         default=True,
@@ -1907,7 +1934,11 @@ async def get_runtime_version():
         commit = commit_result.stdout.strip() or commit
     except (OSError, subprocess.SubprocessError):
         pass
-    _runtime_version_cache = {"branch": branch, "commit": commit}
+    _runtime_version_cache = {
+        "version": get_version(),
+        "branch": branch,
+        "commit": commit,
+    }
     return _runtime_version_cache
 
 
@@ -2428,7 +2459,10 @@ async def my_test_intel_key(platform: str, current_user: dict = Depends(get_curr
     probe = {"fofa": 'title="test"', "hunter": 'web.title="test"',
              "shodan": "http", "zoomeye": "apache"}.get(platform, "http")
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=15)) as client:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(45, connect=15),
+            headers={"User-Agent": user_agent()},
+        ) as client:
             _, rows, _ = await intel_search(client, owner_id, platform, probe, size=1)
     except IntelError as exc:
         return {"ok": False, "error": str(exc)[:200]}
@@ -3061,6 +3095,8 @@ async def session_start(req: MissionStartRequest, current_user: dict = Depends(g
                      mission_mode=str(req.mission_mode or "").strip(),
                      auto_scope_expand=bool(req.auto_scope_expand),
                      c2_approved=bool(req.c2_approved),
+                     containment_approved=req.containment_approved,
+                     target_auth=(req.target_auth or None),
                      fast_summary=bool(req.fast_summary),
                          token_soft_budget=int(req.token_soft_budget or 0))
     )
@@ -4221,40 +4257,20 @@ async def grant_containment_consent(
     grant: bool = True,
     current_user: dict = Depends(get_current_user),
 ):
-    """操作员授权/撤销处置（蓝队）。
+    """（已废弃）处置授权改为创建任务时确认。
 
-    处置会改本机状态（防火墙、隔离目录），所以同意权只在这里：Agent 没有任何
-    工具能写 `containment_approved`，模型最多只能 contain_preview 看命令。
-    同时在进程内登记，运行中的任务立刻生效；并写回权威 Mission JSON，重启后仍有效。
+    应急响应任务默认在创建时授权处置（`containment_approved`），运行中不可
+    补授权——处置会改目标状态，授权必须与任务范围同时确认。此端点保留仅为
+    兼容旧前端/脚本：一律返回 409 并说明如何重新授权。
     """
-    from Tools import Containment as containment
-
     await _verify_session_owner(session_id, current_user["id"])
-    session_file = _sessions_dir / f"{session_id}.json"
-    if not session_file.is_file():
-        raise HTTPException(status_code=404, detail="任务状态文件不存在")
-
-    def _apply() -> bool:
-        store = MissionStore(session_file)
-        mission = store.load()
-        if mission is None:
-            return False
-        mission.containment_approved = bool(grant)
-        mission.record(
-            "operator",
-            "containment_consent_granted" if grant else "containment_consent_revoked",
-            approved_by=int(current_user["id"]),
-        )
-        store.save(mission)
-        return True
-
-    if not await asyncio.to_thread(_apply):
-        raise HTTPException(status_code=404, detail="任务状态不可读")
-    if grant:
-        containment.grant_consent(session_id)
-    else:
-        containment.revoke_consent(session_id)
-    return {"session_id": session_id, "containment_approved": bool(grant)}
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            "处置授权只在创建/重跑任务时确认（应急响应默认开启），运行中不可补授权。"
+            "请重跑任务并勾选「授权处置」。"
+        ),
+    )
 
 
 @app.get("/api/session/{session_id}/c2")

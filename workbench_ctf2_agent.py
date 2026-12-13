@@ -37,6 +37,8 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from core.http_client import lingshu_async_client
+
 try:  # 控制台渲染增强（可选）
     from rich.console import Console
     from rich.table import Table as RichTable
@@ -316,7 +318,7 @@ class LingshuClient:
         self.token = ""
 
     async def login(self) -> str:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with lingshu_async_client(timeout=30.0) as client:
             response = await client.post(
                 f"{self.api_url}/auth/login",
                 json={"username": self.username, "password": self.password},
@@ -326,7 +328,7 @@ class LingshuClient:
             return self.token
 
     async def enabled_providers(self) -> set[str]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with lingshu_async_client(timeout=30.0) as client:
             response = await client.get(
                 f"{self.api_url}/api/model-providers",
                 headers={"Authorization": f"Bearer {self.token}"},
@@ -340,7 +342,7 @@ class LingshuClient:
 
     async def providers_detail(self) -> list[dict[str, Any]]:
         """可用模型池明细：[{id, label, models}]（供 WebUI 下拉菜单）。"""
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with lingshu_async_client(timeout=30.0) as client:
             response = await client.get(
                 f"{self.api_url}/api/model-providers",
                 headers={"Authorization": f"Bearer {self.token}"},
@@ -355,7 +357,7 @@ class LingshuClient:
 
     async def start_session(self, *, target: str, goal: str, provider: str,
                             model: str, mode: str, fast_summary: bool = False) -> str:
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with lingshu_async_client(timeout=60.0) as client:
             response = await client.post(
                 f"{self.api_url}/api/session/start",
                 headers={"Authorization": f"Bearer {self.token}"},
@@ -374,7 +376,7 @@ class LingshuClient:
             return session_id
 
     async def detail(self, session_id: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with lingshu_async_client(timeout=30.0) as client:
             response = await client.get(
                 f"{self.api_url}/api/session/{session_id}",
                 headers={"Authorization": f"Bearer {self.token}"},
@@ -383,7 +385,7 @@ class LingshuClient:
             return response.json()
 
     async def send(self, session_id: str, content: str) -> None:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with lingshu_async_client(timeout=30.0) as client:
             response = await client.post(
                 f"{self.api_url}/api/session/{session_id}/message",
                 headers={"Authorization": f"Bearer {self.token}"},
@@ -394,7 +396,7 @@ class LingshuClient:
     async def stream(self, session_id: str, timeout: int) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         headers = {"Authorization": f"Bearer {self.token}", "Accept": "text/event-stream"}
         deadline = asyncio.get_running_loop().time() + timeout
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout + 30, connect=30)) as client:
+        async with lingshu_async_client(timeout=httpx.Timeout(timeout + 30, connect=30)) as client:
             async with client.stream(
                 "GET", f"{self.api_url}/api/session/{session_id}/stream", headers=headers,
             ) as response:
@@ -1256,7 +1258,7 @@ async def async_main() -> None:
     await lingshu.login()
 
     timeout = httpx.Timeout(60, connect=30)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with lingshu_async_client(timeout=timeout) as client:
         ctf2 = CTF2Client(token)
         if args.status:
             await cmd_status(ctf2, client, token)

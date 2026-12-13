@@ -74,6 +74,21 @@ class LazyAgent:
     def get_if_loaded(self) -> Agent | None:
         return self._agent
 
+    # ── 透传内层 Agent 的运行时配置 ──
+    # 补轮逻辑（run_expert_reply_with_continuation）会把 max_iters 临时压到 3，
+    # 并从 agent.state.context 里提取残段；此前 LazyAgent 不代理这两个属性，
+    # 导致标准模式下补轮拿到的仍是完整预算（最坏 12+12+12 轮）。
+    # 这里在未物化时返回 None（等价于"没有"），物化后透传真实对象。
+    @property
+    def react_config(self):
+        agent = self._agent
+        return getattr(agent, "react_config", None) if agent is not None else None
+
+    @property
+    def state(self):
+        agent = self._agent
+        return getattr(agent, "state", None) if agent is not None else None
+
     async def reset(self, *, name: str | None = None) -> Agent | None:
         """丢弃已缓存的 Agent，使下次 reply 按最新任务状态重建。
 

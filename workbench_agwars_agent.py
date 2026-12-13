@@ -26,6 +26,8 @@ from typing import Any
 
 import httpx
 
+from core.http_client import lingshu_async_client
+
 from workbench_ctf2_agent import LingshuClient, extract_flag, out, run_lingshu
 
 AGWARS_BASE = os.environ.get("AGWARS_API_BASE", "https://arena.hxorz.com:28200")
@@ -468,7 +470,7 @@ async def auto_arena(
 ) -> dict[str, Any]:
     """自动循环：按当前激活题号逐题排队解题；成功即继续下一题。"""
     solved, failed, results = 0, 0, []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(90, connect=30)) as client:
         if not hills:
             shard = str(load_credentials().get("shard") or "")
             if not shard:

@@ -8,9 +8,9 @@
 2. ida_open_binary: 为原始二进制生成 IDA 数据库并打开，返回 database 会话 ID。
 3. IDA_Tool: IDA 逆向工具集（survey_binary / decompile / list_funcs / xrefs_to 等）。
 4. GDB 动态调试能力仅在计划或目标明确需要运行时验证时挂载；以 Toolkit 实际工具为准。
-6. analysis: 委托 Analysis 专家独立研判。
-7. intelpwn_analyze: IntelPwn 二进制静态漏洞分析工具。
-8. analyze_image: 理解授权工作区内的程序截图、流程图、二维码、图形资源和视觉线索。
+5. analysis: 委托 Analysis 专家独立研判。
+6. intelpwn_analyze: IntelPwn 二进制静态漏洞分析工具。
+7. analyze_image: 理解授权工作区内的程序截图、流程图、二维码、图形资源和视觉线索（仅在任务配置了视觉模型时挂载）。
 
 工作流程（严格遵守顺序）：
 1. 先调用 analysis 获取独立研判，确定分析重点。

@@ -186,8 +186,26 @@ def build_mission_title(
     target_kind: str,
     goal: str,
     plan: str,
+    mission_mode: str = "",
 ) -> str:
     """Generate a concise title without exposing the concrete target."""
+    # 应急响应优先按任务模式命名：IR 的 primary 分类通常仍是 web/forensics，
+    # 只按分类命名会得到"Web 安全 - 权限获取"，与"入侵排查/处置"语义不符。
+    if mission_mode == "incident_response":
+        context = f"{goal}\n{plan[:6000]}".lower()
+        ir_intent = next(
+            (
+                label for signals, label in (
+                    (("清除", "删除", "根除", "webshell", "后门", "木马"), "入侵清除"),
+                    (("加固", "补丁", "修复", "整改"), "加固修复"),
+                    (("研判", "溯源", "入侵者", "攻击者", "时间线"), "入侵溯源"),
+                    (("取证", "日志", "镜像", "流量"), "取证分析"),
+                )
+                if any(signal in context for signal in signals)
+            ),
+            "安全事件排查",
+        )
+        return f"应急响应 - {ir_intent}"
     context = f"{goal}\n{plan[:6000]}".lower()
     resolved_category = category
     if resolved_category == "unknown":
@@ -290,7 +308,9 @@ def build_final_mission_title(mission: MissionState) -> str:
         cve = re.search(r"cve-\d{4}-\d+", evidence, re.IGNORECASE)
         if cve:
             detail = cve.group(0).upper()
-    base_title = build_mission_title(category, target_kind, mission.goal, evidence)
+    base_title = build_mission_title(
+        category, target_kind, mission.goal, evidence, mission.mission_mode,
+    )
     category_title, _, initial_intent = base_title.partition(" - ")
     detail = detail or initial_intent
     if mission.success and mission.flag:
@@ -307,13 +327,19 @@ def build_final_mission_title(mission: MissionState) -> str:
 # 各角色 ReAct 最大迭代数（按目标类型）。
 # 这只是单次 Agent 回复的防失控上限，不限制任务的调度次数或工具调用次数。
 _ROLE_BASE_BUDGET = {
-    "network": {"recon": 26, "attack": 28, "reserve": 22, "brain": 16},
-    "archive": {"recon": 22, "attack": 28, "reserve": 28, "brain": 16},
-    "single_file": {"recon": 16, "attack": 24, "reserve": 24, "brain": 14},
-    "directory": {"recon": 22, "attack": 28, "reserve": 26, "brain": 16},
+    "network": {"recon": 26, "attack": 28, "reserve": 22, "brain": 16, "hunt": 26, "detect": 22},
+    "archive": {"recon": 22, "attack": 28, "reserve": 28, "brain": 16, "hunt": 32, "detect": 26},
+    "single_file": {"recon": 16, "attack": 24, "reserve": 24, "brain": 14, "hunt": 24, "detect": 20},
+    "directory": {"recon": 22, "attack": 28, "reserve": 26, "brain": 16, "hunt": 30, "detect": 26},
 }
 
 _ITER_BUDGET_MIN, _ITER_BUDGET_MAX = 12, 40
+# 取证类角色（hunt/detect）单独放宽上限：大型应急响应要把日志/进程/网络/文件
+# 清单都翻一遍，40 轮在大目录取证里不够用。
+_FORENSIC_ROLES = frozenset({"hunt", "detect"})
+_ITER_BUDGET_MAX_FORENSIC = 60
+# 应急响应整体加成：蓝队主线要覆盖研判→遏制→根除→恢复四段
+_IR_ITER_BONUS = 8
 
 # 思考级别对单次 ReAct 最大迭代数的叠加修正。
 _THINKING_ITER_ADJUST = {"low": -4, "min": 8, "max": 16}
@@ -325,21 +351,50 @@ def _max_react_iters(
     complexity: str = "complex",
     plan_items: int = 0,
     thinking: str = "min",
+    *,
+    plan_cap: int | None = None,
 ) -> int:
     """按目标类型、任务复杂度、计划规模和思考级别计算单次 ReAct 最大迭代数。
 
     thinking（模型 Low/Min/Max 档位）叠加固定修正：Low -4 / Min +8 / Max +16；
     本值不构成行动或工具预算。
+
+    ``plan_cap``：计划项加成上限（默认 simple 4 / complex 8）。取证类角色传更大的
+    值，让"计划多的大任务"真的能换到更多轮，而不是 8 项之后就不涨。
     """
-    base = _ROLE_BASE_BUDGET.get(kind, _ROLE_BASE_BUDGET["directory"])[role]
-    plan_bonus = min(plan_items, 4 if complexity == "simple" else 8)
+    role_table = _ROLE_BASE_BUDGET.get(kind, _ROLE_BASE_BUDGET["directory"])
+    # 防御性兜底：角色漏配时不要 KeyError 炸掉整个任务
+    base = role_table.get(role, role_table.get("recon", 20))
+    cap = plan_cap if plan_cap is not None else (4 if complexity == "simple" else 8)
+    plan_bonus = min(plan_items, cap)
     thinking_adjust = _THINKING_ITER_ADJUST.get(str(thinking).lower(), 0)
     if complexity == "simple":
         base = max(_ITER_BUDGET_MIN, int(base * 0.65))
         upper = 24
     else:
-        upper = _ITER_BUDGET_MAX
+        upper = _ITER_BUDGET_MAX_FORENSIC if role in _FORENSIC_ROLES else _ITER_BUDGET_MAX
     return max(_ITER_BUDGET_MIN, min(upper, base + plan_bonus + thinking_adjust))
+
+
+def _forensic_iters(
+    role: str,
+    kind: str,
+    complexity: str,
+    plan_items: int,
+    thinking: str,
+    mission_mode: str,
+) -> int:
+    """取证类角色（hunt/detect）的迭代预算。
+
+    在通用公式之上：计划项加成上限抬到 12（大型取证宁可多翻），
+    应急响应再加 _IR_ITER_BONUS 轮，上限受 _ITER_BUDGET_MAX_FORENSIC 约束。
+    """
+    budget = _max_react_iters(
+        kind, role, complexity, plan_items, thinking=thinking, plan_cap=12,
+    )
+    if mission_mode == "incident_response":
+        budget += _IR_ITER_BONUS
+    return min(_ITER_BUDGET_MAX_FORENSIC, max(_ITER_BUDGET_MIN, budget))
 
 
 def _mission_complexity(
@@ -495,7 +550,38 @@ def _commit_recon_reclassification(
         and target_kind == "network"
         and has_http_evidence
     )
-    if web_network_guard_applied:
+    # 应急响应（IR）例外：IR 的主线是"入侵排查/处置"，Web 只是入口面。
+    # 此前护栏无条件把 primary 改成 web，导致 12 个 IR 会话 primary 全是 web，
+    # 标题显示"Web 安全 - 权限获取"，Web 技能挂载压过 IR 技能。
+    is_ir_mission = str(mission.mission_mode or "") == "incident_response"
+    if web_network_guard_applied and is_ir_mission:
+        candidate = result.candidate
+        preserved_primary = (
+            previous.primary if previous.primary in {"ir", "forensics"} else "ir"
+        )
+        secondary = [
+            item
+            for item in [candidate.primary, *candidate.secondary]
+            if item not in {preserved_primary, "unknown"}
+        ]
+        result.candidate = CategoryDecision(
+            primary=preserved_primary,
+            secondary=list(dict.fromkeys(secondary)),
+            confidence=candidate.confidence,
+            scores=dict(candidate.scores),
+            evidence=[
+                *candidate.evidence,
+                "分类护栏(IR): 已确认 HTTP/HTTPS，但应急响应主线保留为 "
+                f"{preserved_primary}；web 仅作入口面辅分类",
+            ],
+            stage="post_recon",
+        )
+        result.accepted = True
+        result.reason = (
+            "IR 任务应用 Web 护栏例外：主分类保留 "
+            f"{preserved_primary}，HTTP 面降为辅分类（Web 技能仍可加载）"
+        )
+    elif web_network_guard_applied:
         candidate = result.candidate
         auxiliary_categories = [
             category
@@ -948,6 +1034,7 @@ async def run_summary_report(
         set_usage_context(model, user_id, report_key, "summary")
         summary_agent = create_summary_agent(
             model,
+            mission_mode=str(mission.mission_mode or ""),
             offloader=offloader,
             # 报告完整性优先，不使用运行阶段为低延迟设置的角色级裁剪。
             context_config=build_agent_context_config(),
@@ -1170,14 +1257,30 @@ class _ApprovalBroker:
         """CLI 通道：终端询问操作员（executor 中运行避免阻塞事件循环）。"""
         print(f"\n{'='*60}")
         approval_type = str((scan_summary or {}).get("approval_type") or "exploitation")
-        print(
-            "[人工审批] Orchestrator 请求确认授权范围"
-            if approval_type == "scope"
-            else "[人工审批] Orchestrator 请求进入攻击阶段（EXPLOITATION）"
-        )
+        if approval_type == "scope":
+            print("[人工审批] Orchestrator 请求确认授权范围")
+        elif approval_type == "containment":
+            print("[人工审批] Orchestrator 请求授权执行处置动作（会修改目标/本机状态）")
+        else:
+            print("[人工审批] Orchestrator 请求进入攻击阶段（EXPLOITATION）")
         if scan_summary:
             target = scan_summary.get("target", "未知")
             print(f"[目标] {target}")
+            containment_plan = scan_summary.get("containment_plan")
+            if isinstance(containment_plan, dict):
+                print(
+                    f"[处置方案] {containment_plan.get('kind')} → "
+                    f"{containment_plan.get('target')}",
+                )
+                print(f"[执行位置] {'目标主机（SSH）' if containment_plan.get('remote') else '本机'}")
+                print(f"[命令] {containment_plan.get('command')}")
+                print(f"[回滚] {containment_plan.get('rollback') or '（不可逆）'}")
+                print(f"[复测] {containment_plan.get('verify_command') or '（未定义）'}")
+                if scan_summary.get("requires_remote_auth"):
+                    print(
+                        "[注意] 目标为远程主机但未配置 SSH 凭据：CLI 无法现场补充，"
+                        "请在创建任务时填写「目标 SSH 凭据」，本次将无法执行。",
+                    )
             findings = scan_summary.get("findings", [])
             if findings:
                 print(f"[侦察发现] ({len(findings)} 条)")
@@ -1217,7 +1320,11 @@ class _ApprovalBroker:
                     selected = str(options[int(selection) - 1].get("id", selected))
             except (EOFError, KeyboardInterrupt):
                 pass
-        print(f"[人工审批] 操作员{'批准' if approved else '拒绝'}了攻击阶段授权。")
+        action_label = {
+            "scope": "授权范围调整",
+            "containment": "处置执行",
+        }.get(approval_type, "攻击阶段授权")
+        print(f"[人工审批] 操作员{'批准' if approved else '拒绝'}了{action_label}。")
         return {
             "approved": approved,
             "decision": "批准" if approved else "拒绝",
@@ -1287,6 +1394,9 @@ class _ApprovalBroker:
             "selected_plan_id": selected_plan_id,
             "priority_order": priority_order,
         }
+        # 处置审批可携带操作员现场补充的 SSH 凭据（host 由 Orchestrator 锚定任务目标）
+        if isinstance(parsed.get("target_auth"), dict):
+            result["target_auth"] = parsed["target_auth"]
         if self._event_callback is not None:
             self._event_callback(
                 "approval_resolved",
@@ -1560,6 +1670,62 @@ def _mission_mode(target_spec: TargetSpec, goal: str, taskbook_text: str = "") -
     if pentest or target_spec.kind == "network":
         return "authorized_pentest"
     return "ctf" if target_spec.kind != "network" else "authorized_pentest"
+
+
+def _resolve_containment_approval(
+    requested: bool | None, mission_mode: str,
+) -> bool:
+    """处置授权只在创建任务时确认：未显式传值时应急响应默认开启。
+
+    `None` 表示调用方没有表态（CLI 未传 --containment-*、旧 API 客户端），
+    此时按任务模式推断；显式 True/False 一律尊重（操作员取消勾选即不授权）。
+    """
+    if requested is not None:
+        return bool(requested)
+    return str(mission_mode or "") == "incident_response"
+
+
+# 显式拒绝处置的审计事件：出现过任意一条，续跑时不得自动补授权
+_CONTAINMENT_REFUSAL_EVENTS = frozenset({
+    "containment_denied_not_authorized",
+    "containment_approval_denied",
+    "containment_consent_revoked",
+})
+# 创建时对处置授权表过态的审计事件（勾选/未勾选都记）：出现任意一条说明
+# 该任务已在新授权流程下创建，续跑时不得把"未勾选"当成"老任务缺字段"。
+_CONTAINMENT_DECISION_EVENTS = frozenset({
+    "containment_consent_granted_at_creation",
+    "containment_consent_declined_at_creation",
+})
+
+
+def _migrate_legacy_containment_consent(mission: MissionState) -> bool:
+    """老 IR 任务续跑时按"应急响应默认授权"补齐处置授权。
+
+    2026-12-13 之前创建的 IR 任务没有「创建时授权」概念，schema 迁移只会补
+    false。仅在 **IR 模式 + 当前未授权 + 审计链既无创建时表态、也无显式拒绝**
+    时补一次授权并写 `containment_consent_migrated`；新流程下明确不勾选或运行中
+    拒绝过的任务保持拒绝。
+
+    Returns:
+        True 表示本次补齐了授权（调用方需同步进程级同意）。
+    """
+    if str(mission.mission_mode or "") != "incident_response":
+        return False
+    if mission.containment_approved:
+        return False
+    decisions = {str(event.action or "") for event in (mission.events or [])}
+    if decisions & _CONTAINMENT_DECISION_EVENTS:
+        return False
+    if decisions & _CONTAINMENT_REFUSAL_EVENTS:
+        return False
+    mission.containment_approved = True
+    mission.record(
+        "system", "containment_consent_migrated",
+        reason="legacy_ir_default_approval",
+        note="老 IR 任务无创建时授权记录，按默认授权续跑；显式拒绝过的任务不迁移",
+    )
+    return True
 
 
 def _default_goal_for(run_mode: str, mission_mode: str) -> str:
@@ -1873,6 +2039,8 @@ async def run_mission(
     mission_mode: str = "",
     auto_scope_expand: bool = False,
     c2_approved: bool = False,
+    containment_approved: bool | None = None,
+    target_auth: dict[str, Any] | None = None,
     existing_runtime: MissionRuntime | None = None,
     keep_runtime: bool = False,
     runtime_sink: dict[str, Any] | None = None,
@@ -2065,6 +2233,13 @@ async def run_mission(
         _bind_endpoint_events(mission, event_callback)
         if not mission.mission_mode:
             mission.mission_mode = _mission_mode(target_spec, goal_text, taskbook_text)
+        # 老 IR 任务续跑：创建时授权字段不存在（schema 默认 false）时按"应急响应
+        # 默认授权"补齐；显式拒绝过的任务保持拒绝，并留 containment_consent_migrated。
+        if _migrate_legacy_containment_consent(mission):
+            print("[系统] 老应急响应任务补齐处置授权（按默认授权续跑，审计已记录）")
+            if session_id:
+                from Tools import Containment as _containment_resume
+                _containment_resume.grant_consent(session_id)
         if not mission.declared_scope:
             mission.declared_scope = {
                 "targets": list((mission.target_spec or {}).get("declared_network_targets") or declared_network_targets),
@@ -2105,6 +2280,14 @@ async def run_mission(
             c2_approval_decision=("创建任务时授权 C2 作战" if c2_approved else ""),
             c2_approval_resolved_at=(
                 datetime.now().astimezone().isoformat() if c2_approved else ""
+            ),
+            # 远程处置凭据（IR）：只接受等于任务目标的主机，实际校验在
+            # Tools/Containment.remote_from_mission（Agent 不能自行指定主机）
+            target_auth=dict(target_auth or {}),
+            # 处置授权：与 C2 同源——只在创建任务时确认（应急响应默认开启），
+            # 之后不可在控制台补授权。Agent 没有任何工具能写这个字段。
+            containment_approved=_resolve_containment_approval(
+                containment_approved, mission_mode,
             ),
             target_spec={
                 "kind": target_spec.kind,
@@ -2150,6 +2333,23 @@ async def run_mission(
             # 授权来源可追溯：作战台不再提供逐会话授权，这里就是唯一入口。
             mission.record(
                 "operator", "c2_consent_granted_at_creation",
+                source="task_creation", mission_mode=mission_mode, run_mode=run_mode,
+            )
+        if mission.containment_approved:
+            # 处置授权同样只在创建时确认：审计记录来源，进程级同意立即生效，
+            # 运行中的 contain_apply 无需再弹审批。
+            mission.record(
+                "operator", "containment_consent_granted_at_creation",
+                source="task_creation", mission_mode=mission_mode, run_mode=run_mode,
+            )
+            if session_id:
+                from Tools import Containment as _containment_consent
+                _containment_consent.grant_consent(session_id)
+        elif mission.mission_mode == "incident_response":
+            # IR 默认授权，因此走到这里说明操作员创建时明确取消了勾选。
+            # 留痕后，续跑时的"老任务补授权"迁移不会再把它翻回 true。
+            mission.record(
+                "operator", "containment_consent_declined_at_creation",
                 source="task_creation", mission_mode=mission_mode, run_mode=run_mode,
             )
         available_commands = [
@@ -3127,6 +3327,8 @@ async def run_mission(
                 # agentic middleware 是否被模型调用不可观测及 Brain/Attack 重复检索。
                 rag_middleware=None,
                 plan_tool_mode="item" if qwen_flat_plan_tools else "batch",
+                # 计划阶段枚举随任务模式切换：IR 用 ir_* 四阶段，否则渗透五阶段
+                mission_mode=mission_runtime.mission.mission_mode,
                 offloader=mission_runtime.workspace,
                 context_config=_role_context("brain"),
                 state=build_role_agent_state(mission_id, "brain") if use_v2_workspace else None,
@@ -3247,7 +3449,9 @@ async def run_mission(
             mission_runtime.mission.title = prefix_session_title(
                 mission_runtime.mission.session_id,
                 build_mission_title(
-                    category_decision.primary, target_spec.kind, mission_runtime.mission.goal, mission_runtime.mission.plan,
+                    category_decision.primary, target_spec.kind,
+                    mission_runtime.mission.goal, mission_runtime.mission.plan,
+                    mission_runtime.mission.mission_mode,
                 ),
             )
             mission_runtime.mission.record("system", "fast_mode_plan_skipped", category=category_decision.primary)
@@ -3623,6 +3827,7 @@ async def run_mission(
                     target_spec.kind,
                     mission_runtime.mission.goal,
                     mission_runtime.mission.plan,
+                    mission_runtime.mission.mission_mode,
                 ),
             )
             mission_runtime.mission.record("Brain", "plan_created", plan_items_count=len(mission_runtime.mission.plan_items))
@@ -3771,6 +3976,7 @@ async def run_mission(
                 target_spec.kind,
                 mission_runtime.mission.goal,
                 "\n".join(str(item.content) for item in mission_runtime.mission.facts[-8:]),
+                mission_runtime.mission.mission_mode,
             )
             mission_runtime.mission.record(
                 "system", "attack_agent_reconfigured_for_category",
@@ -3869,6 +4075,11 @@ async def run_mission(
                     ),
                     workspace_root=str(ws_root) if ws_root else None,
                     judge=_shell_judge,
+                    # 取证预算：此前未接公式、固定 12 轮，大目录取证做不完
+                    max_iters=_forensic_iters(
+                        "hunt", target_spec.kind, complexity,
+                        len(mission_runtime.mission.plan_items), model_ver, mission_mode,
+                    ),
                     # 范围校验目标必须是任务目标（此前传 workdir，Hunt 完全无法
                     # 对目标主机执行 ssh/scp 类取证命令）
                     target=execution_target,
@@ -3898,6 +4109,10 @@ async def run_mission(
                     ),
                     workspace_root=str(ws_root) if ws_root else None,
                     judge=_shell_judge,
+                    max_iters=_forensic_iters(
+                        "detect", target_spec.kind, complexity,
+                        len(mission_runtime.mission.plan_items), model_ver, mission_mode,
+                    ),
                 ),
             )
 
@@ -4561,6 +4776,15 @@ async def run_mission(
                 #     自身 reply 仍被打断 → 仅恢复，继续推进
                 #  3) 真正的停止请求 → re-raise 让外层 finally 处理清理
                 if steering.get("cancel_requested"):
+                    # 取消也要留下确定性终态：否则磁盘停在 success=None +
+                    # 工作阶段，与 UI 的 cancelled 不一致（6962 会话即此形态）
+                    try:
+                        mission_runtime.mission.finalize_as_cancelled(
+                            "操作员取消任务",
+                        )
+                        mission_runtime.store.save(mission_runtime.mission)
+                    except Exception:  # noqa: BLE001 - 收敛失败不掩盖取消
+                        logger.debug("取消态收敛失败", exc_info=True)
                     raise
                 pending = _next_steering_input()
                 if pending:
@@ -4848,6 +5072,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="测绘发现的私网新主机自动加入授权范围（仅 mlps/渗透系模式；公网永不自动）",
     )
     parser.add_argument(
+        "--ssh-user",
+        default="",
+        help="应急响应远程处置：目标主机 SSH 用户名（主机锚定 --target；"
+             "密码从环境变量 LINGSHU_TARGET_SSH_PASSWORD 读取，避免出现在进程列表）",
+    )
+    parser.add_argument(
+        "--ssh-port",
+        type=int,
+        default=0,
+        help="应急响应远程处置：目标 SSH 端口（默认 22）",
+    )
+    parser.add_argument(
+        "--ssh-key",
+        default="",
+        help="应急响应远程处置：目标 SSH 私钥路径（未提供密码时使用）",
+    )
+    parser.add_argument(
         "--token-budget",
         type=int,
         default=0,
@@ -4863,6 +5104,17 @@ def main() -> None:
     配置类错误（ValueError/RuntimeError）会被包装成 SystemExit 以非零码退出。
     """
     args = build_parser().parse_args()
+    # 应急响应远程处置凭据：密码只从环境变量读取，不放进命令行（避免 ps 泄露）
+    target_auth = None
+    if str(args.ssh_user or "").strip():
+        target_auth = {"user": str(args.ssh_user).strip()}
+        password = os.getenv("LINGSHU_TARGET_SSH_PASSWORD", "")
+        if password:
+            target_auth["password"] = password
+        if args.ssh_port:
+            target_auth["port"] = int(args.ssh_port)
+        if str(args.ssh_key or "").strip():
+            target_auth["key_path"] = str(args.ssh_key).strip()
     try:
         asyncio.run(
             run_mission(
@@ -4873,6 +5125,7 @@ def main() -> None:
                 token_soft_budget=args.token_budget,
                 mission_mode=args.mission_mode or "",
                 auto_scope_expand=args.auto_scope_expand,
+                target_auth=target_auth,
             ),
         )
     except (ValueError, RuntimeError) as exc:

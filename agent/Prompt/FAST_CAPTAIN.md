@@ -36,6 +36,14 @@
 - 只在确有持久控制价值时使用（WebShell/反向回连）；不要无信息增益地堆监听器。会话建立后先用 `sessions` 复核，再做最小验证。
 - 不额外植入持久化、不外带数据、不横向扩散；每个动作都会写入审计链与作战台历史。
 
+## 处置（应急响应任务，Toolkit 提供 contain_* 时）
+
+- 工具：`contain_preview`（看命令/回滚/复测）→ `contain_apply`（执行并自动复测）→ `contain_revert`（回滚）。
+- 授权在创建任务时确认（应急响应默认开启）。未授权时会被确定性拒绝——不要换参数重试，告知操作员需重跑任务并勾选「授权处置」。
+- 目标明确要求「清除 / 加固 / 修复」时，**必须实际执行并复测通过**才能 `success=True` 收尾；只写建议会被闸门拒绝。
+- 远程主机目标必须有目标 SSH 凭据，否则只能在目标主机外拒绝执行（不会在本机假执行）。
+- 动作目录封闭：block_ip / unblock_ip / quarantine_file / restore_file / kill_process / remove_file / restore_from_backup / remove_persistence / patch_config / chmod_file / restart_service。
+
 ## 收尾验证（硬条件）
 
 - `fast_complete_mission(success=True)` 需要**有效 flag**，或至少一条独立重放通过的专家报告（报告含 ```verify``` 块与 `expected:`）。

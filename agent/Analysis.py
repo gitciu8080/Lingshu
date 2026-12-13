@@ -9,13 +9,13 @@ from agent.experts import ANALYSIS_EXPERT
 ANALYSIS_SYS_PROMPT = load_prompt("ANALYSIS")
 
 
-# 应急响应模式下的研判纪律（证据保全顺序 + 处置红线），按模式附加
+# 应急响应模式下的研判纪律（证据保全顺序 + 处置纪律），按模式附加
 _IR_ANALYSIS_DISCIPLINE = (
 
     "\n\n## 应急响应模式附加纪律（incident_response）\n"
     "- 研判对象是入侵证据而非漏洞：输出按「时间线贡献 / 持久化判定 / IOC 归纳」组织；\n"
     "- 证据保全顺序：哈希固定 → 内存急症 → 持久化点位 → 横向痕迹 → IOC 汇总；\n"
-    "- 处置红线：只研判不动手——不得建议智能体执行删除/封禁/重启，处置一律写入报告建议由人工执行；\n"
+    "- 处置纪律：你只做研判；删除/封禁/重启等处置由调度者经 contain 通道执行（未授权时写入报告建议，已授权时 Orchestrator 执行并自动复测）；\n"
     "- 结论必须区分 [Verified]（证据支持）/ [Inferred]（推断）/ [Unverified]（待复核）。"
 )
 

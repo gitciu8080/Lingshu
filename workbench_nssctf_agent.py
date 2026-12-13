@@ -18,6 +18,8 @@ from typing import Any
 
 import httpx
 
+from core.http_client import lingshu_async_client
+
 from workbench_ctf2_agent import (
     WORKDIR,
     LingshuClient,
@@ -269,7 +271,7 @@ async def auto_arena(
 ) -> dict[str, Any]:
     """全自动循环：领题 → 解题 → 提交 → 正确计数 / 否则放弃 → 下一题。"""
     solved, failed, results = 0, 0, []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=30)) as client:
+    async with lingshu_async_client(timeout=httpx.Timeout(60, connect=30)) as client:
         while solved + failed < limit and not (stop_event and stop_event.is_set()):
             data = await nss.next_challenge(client)
             attempt = data.get("attempt")

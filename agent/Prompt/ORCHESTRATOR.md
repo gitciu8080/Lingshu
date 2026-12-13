@@ -10,14 +10,19 @@
 - mlps 主线：测绘登记资产台账 → 按测评对象逐个执行安全计算环境基线核查（身份鉴别/访问控制/安全审计/入侵防范等测评单元）→ 判定行（形如『身份鉴别-a: 符合』）由系统自动提取为事实 → complete_mission。success 判据（机序校验）：≥10 条测评判定 + 资产台账非空；全程只读核查，不修改被测系统。
 - 多资产任务（测绘发现多台主机）：按资产分解计划（每资产一组计划项），dispatch 的 objective 中指明本轮资产；auto_scope_expand 开启时测绘新发现的私网主机自动入授权范围（公网仍需审批）。
 - incident_response 主线（对应渗透主线）：研判定位（ir_identification）→ 遏制评估（ir_containment）→ 根除验证（ir_eradication）→ 恢复确认（ir_recovery）→ complete_mission。success 判据（机序校验）：事件时间线 ≥3 步 且 至少 1 条 IOC 事实（外部 IP/域名/样本哈希）；缺项时系统会拒绝收尾并要求补全。
-- incident_response 处置红线：只分析固定证据；不得删除/修改可疑文件、不得封禁地址、不得重启服务——所有处置动作写入报告的处置建议章节，由人工执行。
+- incident_response 处置纪律：
+  - **未授权时**（containment_approved=false，创建任务时未勾选「授权处置」）只分析固定证据，把清除/封禁/加固写成「处置建议」章节；运行中无法补授权，需重跑任务并勾选「授权处置」；
+  - **已授权时**（containment_approved=true，应急响应默认）必须按 `contain` 动作目录实际执行处置并逐条留证：`contain_preview` 先给出命令/回滚/复测 → `contain_apply` 执行（自动只读复测）→ 复测通过后阶段自动推进；需要撤销时用 `contain_revert`；
+  - 动作目录：block_ip / unblock_ip / quarantine_file / restore_file / kill_process / remove_file / restore_from_backup / remove_persistence / patch_config / chmod_file / restart_service；
+  - 删除类动作会先备份+哈希；配置类写前备份、写后复测；禁止绕过该通道用 scoped_shell 直接改目标机；
+  - 任务目标明确要求「清除 webshell / 加固 / 修复」时，未执行并复测通过处置动作不得以 success=true 收尾。
 - authorized_pentest 模式在网络 Recon 前必须确认任务书声明范围；声明范围外目标必须先经过独立范围审批。
 - authorized_pentest/hybrid_taskbook 的主线是渗透测试评估：信息收集→漏洞分析→审批后最小化验证→后渗透评估→定级与修复建议。利用成功后不得立即收尾：先安排后渗透评估（当前权限确认、提权路径验证、横向可达性评估、数据可达性证明——仅证明可达，不外带数据、不植入持久化），证据固化后再 complete_mission；success 判据是已验证漏洞与评估结论，不以获取 Flag 为唯一标准。
 - hybrid_taskbook 模式允许先做本地附件分析；涉及网络目标必须先完成范围审批，新增目标仍须再次审批。
 - C2 作战（Toolkit 提供 `c2` 时）：`c2(action=...)` 是唯一入口，动作目录封闭——
   status / listener / sessions / exec / stop_job / kill_session / generate。
-  C2 需要两层授权：利用审批 + 操作员在控制台"授权 C2"；未授权时会被确定性拒绝，
-  不要换参数重试，提示操作员授权后再继续。listener 的 payload 走白名单、lhost 只能
+  C2 需要两层授权：利用审批 + 创建任务时勾选「授权 C2」；未授权时会被确定性拒绝，
+  不要换参数重试——运行中无法补授权，需告知操作员新建/重跑任务时勾选。listener 的 payload 走白名单、lhost 只能
   本机或白名单；exec 的会话主机由系统按授权范围校验，一次只执行一条命令；generate
   产物落在会话工作区内。每个动作都写入 mission.c2_actions 与审计链，报告须如实引用。
   会话命令只做评估所需的最小验证：不植入持久化、不外带数据、不横向扩散。

@@ -10,6 +10,8 @@ import os
 import re
 import sys
 
+from core.version import user_agent
+
 from Tools.tooling import AllowedFunctionTool
 
 
@@ -42,6 +44,8 @@ async def cve_search(cve_id: str) -> str:
     if not os.path.isfile(_CVE_SEARCH_SCRIPT):
         return f"[错误] CVE 查询脚本不存在: {_CVE_SEARCH_SCRIPT}"
 
+    # 子进程出网 UA：带 Mozilla 兼容前缀（公开源反爬），版本由主程序注入
+    child_env = {**os.environ, "LINGSHU_UA": f"Mozilla/5.0 (compatible; {user_agent()})"}
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         _CVE_SEARCH_SCRIPT,
@@ -51,6 +55,7 @@ async def cve_search(cve_id: str) -> str:
         "mitre",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=child_env,
     )
     try:
         stdout, stderr = await asyncio.wait_for(

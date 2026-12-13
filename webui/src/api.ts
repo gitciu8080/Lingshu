@@ -282,7 +282,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ username, password, email, invite_code }),
     }),
-  version: () => request<{ branch: string; commit: string }>("/api/version"),
+  version: () => request<{ version: string; branch: string; commit: string }>("/api/version"),
   me: () => request<{ id: number; username: string; role: string; onboarded?: boolean }>("/auth/me"),
   markOnboarded: () => request<{ message: string }>("/auth/onboarded", { method: "PUT" }),
   superadminUsers: () => request<{ users: SystemUser[] }>("/api/superadmin/users"),
@@ -524,7 +524,7 @@ export const api = {
       newestSeq: Number(data?.newest_seq || 0),
     };
   },
-  create: (data: Record<string, string | boolean>) =>
+  create: (data: Record<string, unknown>) =>
     request<{ session_id: string }>("/api/session/start", {
       method: "POST",
       body: JSON.stringify(data),
@@ -537,7 +537,14 @@ export const api = {
   approvalDecision: (
     id: string,
     decision: "批准" | "补充侦察" | "拒绝",
-    selection: { selected_plan_id: string; priority_order: string[] },
+    selection: {
+      selected_plan_id: string;
+      priority_order: string[];
+      // 处置授权弹窗现场补充的目标 SSH 凭据（只随审批决策提交，不进消息记录）
+      target_auth?: {
+        user: string; password?: string; port?: number; key_path?: string;
+      };
+    },
   ) =>
     request(`/api/session/${encodeURIComponent(id)}/message`, {
       method: "POST",
@@ -547,11 +554,6 @@ export const api = {
     request(`/api/session/${encodeURIComponent(id)}/cancel`, {
       method: "POST",
     }),
-  containmentConsent: (id: string, grant: boolean) =>
-    request<{ session_id: string; containment_approved: boolean }>(
-      `/api/session/${encodeURIComponent(id)}/containment-consent?grant=${grant}`,
-      { method: "POST" },
-    ),
   sessionC2: (id: string) =>
     request<{
       session_id: string;
@@ -626,7 +628,10 @@ export const api = {
         started_at?: string; completed_at?: string }[];
       containment_approved: boolean;
       containment_actions: { kind: string; target: string; command: string;
-        rollback?: string; reversible?: boolean;
+        rollback?: string; reversible?: boolean; remote?: boolean;
+        backup_path?: string; verify_command?: string;
+        verification?: { passed?: boolean; command?: string; output?: string;
+          reason?: string; expect?: string } | null;
         result?: { returncode?: number | null } }[];
       attack_chain: { objective?: string; report?: string; service?: string;
         cve?: string; timestamp?: string; evidence_id?: string;

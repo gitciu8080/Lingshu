@@ -16,6 +16,7 @@ from typing import Any
 from core.config import RuntimeConfig
 
 
+from core.version import user_agent
 logger = logging.getLogger(__name__)
 
 _DEFAULT_FETCH_K = 8
@@ -276,6 +277,25 @@ class RAGService:
                 max_retries=int(self.runtime.embedding_model_settings.get("max_retries", 3)),
                 context_size=int(self.runtime.embedding_model_settings.get("context_size", 8191)),
             )
+            # 统一出网 UA：agentscope 的 OpenAIEmbeddingModel 构造器没有
+            # client_kwargs，无法在构造时传 default_headers；这里换掉内部 client。
+            # full_endpoint 模式已被 _FullEndpointEmbeddingsClient 包裹，需保持包裹，
+            # 所以按其 `_inner` 属性替换，而不是直接赋 embedding.client。
+            try:
+                import openai as _openai
+
+                ua_client = _openai.AsyncOpenAI(
+                    api_key=self.runtime.embedding_api_key,
+                    base_url=self.runtime.embedding_base_url or None,
+                    default_headers={"User-Agent": user_agent()},
+                )
+                inner = getattr(embedding.client, "_inner", None)
+                if inner is not None:
+                    embedding.client._inner = ua_client
+                else:
+                    embedding.client = ua_client
+            except Exception:  # noqa: BLE001 — UA 注入失败不阻断知识库
+                logger.debug("Embedding UA 注入失败", exc_info=True)
             # 兼容端点可能忽略 dimensions 参数，不能直接把配置值当成真实维度。
             # 先用单条探测文本取得实际向量长度，再以真实维度创建/校验 collection。
             actual_dimensions = await self._probe_embedding_dimensions(embedding)

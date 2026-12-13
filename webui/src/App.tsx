@@ -194,6 +194,8 @@ type Mission = Record<string, unknown> & {
   exploitation_approval_requested_at?: string;
   exploitation_approval_resolved_at?: string;
   mission_mode?: string;
+  containment_approved?: boolean;
+  containment_actions?: unknown[];
   category_decision?: { primary?: string; secondary?: string[]; confidence?: number };
   declared_scope?: Record<string, unknown>;
   authorized_scope?: Record<string, unknown>;
@@ -1177,7 +1179,9 @@ function Login({ onReady }: { onReady: () => void }) {
   const [user, setUser] = useState(""),
     [password, setPassword] = useState(""),
     [inviteCode, setInviteCode] = useState(""),
-    [version, setVersion] = useState({ branch: "unknown", commit: "unknown" }),
+    [version, setVersion] = useState({
+      version: "unknown", branch: "unknown", commit: "unknown",
+    }),
     [register, setRegister] = useState(false);
   useEffect(() => {
     void api.version().then(setVersion).catch(() => undefined);
@@ -1249,7 +1253,7 @@ function Login({ onReady }: { onReady: () => void }) {
         <button className="danger-button">
           {register ? "创建账户" : "进入控制台"} <span>→</span>
         </button>
-        <footer><GitBranch size={11} /> 分支 {version.branch} · 提交 {version.commit}<br/>
+        <footer><GitBranch size={11} /> 版本 {version.version} · 分支 {version.branch} · 提交 {version.commit}<br/>
           广交院·信智学院 | Lingshu Agent 项目 <br/>
           <a href="https://beian.miit.gov.cn/">粤ICP备2024275751号</a>
           <br/>
@@ -1336,6 +1340,16 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
   const [missionMode, setMissionMode] = useState("auto");
   const [autoScopeExpand, setAutoScopeExpand] = useState(false);
   const [c2Approved, setC2Approved] = useState(false);
+  // 处置授权：与 C2 同源，只在创建任务时确认。应急响应默认勾选（用户明确要求
+  // "既然是应急响应就默认授权"），其余模式默认关闭；运行中不可补授权。
+  const [containmentApproved, setContainmentApproved] = useState(true);
+  // 应急响应远程处置凭据（可选）：仅随任务 JSON 保存，用于含远程受控主机的 contain_apply
+  const [sshUser, setSshUser] = useState("");
+  const [sshPassword, setSshPassword] = useState("");
+  const [sshPort, setSshPort] = useState("22");
+  const [sshKeyPath, setSshKeyPath] = useState("");
+  const showSshAuth = missionMode === "incident_response" || missionMode === "auto";
+  const showContainmentAuth = missionMode === "incident_response" || missionMode === "auto";
   // 单任务模式（默认跟随全局，对话框内可改）
   const [mode, setMode] = useState<RunMode>("standard");
   useEffect(() => { if (open) setMode(runMode); }, [open, runMode]);
@@ -1374,6 +1388,17 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
       // 附件与网络授权目标是两个独立概念：上传的文件作为分析对象，
       // 输入框中的 IP/主机名作为本次网络操作的授权范围。
       const resolvedTarget = enteredTarget || uploaded?.target || "";
+      // 远程处置凭据：不填 host，由后端锚定任务目标主机（避免 URL/端口的写法差异）
+      const sshPortNumber = Number(sshPort.trim());
+      const remoteAuth = showSshAuth && sshUser.trim()
+        ? {
+            user: sshUser.trim(),
+            ...(sshPassword ? { password: sshPassword } : {}),
+            ...(sshKeyPath.trim() ? { key_path: sshKeyPath.trim() } : {}),
+            ...(Number.isInteger(sshPortNumber) && sshPortNumber > 0 && sshPortNumber !== 22
+              ? { port: sshPortNumber } : {}),
+          }
+        : null;
       const r = await api.create({
         target: resolvedTarget,
         ...(enteredTarget && uploaded ? { attachment_target: uploaded.target } : {}),
@@ -1385,6 +1410,9 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
         ...(missionMode !== "auto" ? { mission_mode: missionMode } : {}),
         ...(autoScopeExpand ? { auto_scope_expand: true } : {}),
         ...(c2Approved ? { c2_approved: true } : {}),
+        // 必须显式传值：省略时后端会按 IR 默认授权推断，操作员取消勾选会被忽略
+        containment_approved: showContainmentAuth ? containmentApproved : false,
+        ...(remoteAuth ? { target_auth: remoteAuth } : {}),
         ...(provider === "qwen" || provider.startsWith("qwen::")
           ? { qwen_tool_call_mode: qwenToolMode } : {}),
       });
@@ -1502,6 +1530,54 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
                 <option value="ctf">CTF 夺旗</option>
               </select>
             </label>
+            {showSshAuth && (
+              <details className="ssh-auth-block">
+                <summary>目标 SSH 凭据（可选，用于应急响应远程取证/处置）</summary>
+                <div className="ssh-auth-grid">
+                  <label>
+                    用户名
+                    <input
+                      value={sshUser}
+                      onChange={(e) => setSshUser(e.target.value)}
+                      placeholder="如 root / togie"
+                      autoComplete="off"
+                    />
+                  </label>
+                  <label>
+                    密码
+                    <input
+                      type="password"
+                      value={sshPassword}
+                      onChange={(e) => setSshPassword(e.target.value)}
+                      placeholder="留空则用私钥或默认密钥"
+                      autoComplete="new-password"
+                    />
+                  </label>
+                  <label>
+                    端口
+                    <input
+                      value={sshPort}
+                      onChange={(e) => setSshPort(e.target.value)}
+                      inputMode="numeric"
+                      placeholder="22"
+                    />
+                  </label>
+                  <label>
+                    私钥路径
+                    <input
+                      value={sshKeyPath}
+                      onChange={(e) => setSshKeyPath(e.target.value)}
+                      placeholder="可选，如 /root/.ssh/id_ed25519"
+                    />
+                  </label>
+                </div>
+                <small>
+                  仅应急响应任务生效：Agent 经 ssh 在目标主机执行处置动作，主机锚定
+                  本任务目标，密码经环境变量传递、不进入命令行。凭据随任务 JSON
+                  保存（与任务描述同级的明文），请勿在共享环境填写生产口令。
+                </small>
+              </details>
+            )}
             {(provider === "qwen" || provider.startsWith("qwen::")) && <label>
               工具调用难度
               <select value={qwenToolMode} onChange={(e) => setQwenToolMode(e.target.value)}>
@@ -1547,6 +1623,23 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
                 </span>
               </label>
             )}
+            {showContainmentAuth && (
+              <label className="fast-summary-toggle">
+                <input
+                  type="checkbox"
+                  checked={containmentApproved}
+                  onChange={(e) => setContainmentApproved(e.target.checked)}
+                />
+                <span>
+                  <b>授权处置（清除 / 加固 / 封禁）</b>
+                  <small>
+                    应急响应默认开启。授权后 Agent 可在封闭动作目录内删除恶意文件、
+                    打补丁、封禁 IP、重启服务；每条动作登记回滚并自动只读复测。
+                    创建后不可补授权。
+                  </small>
+                </span>
+              </label>
+            )}
             </div>
             </fieldset>
             <div className="modal-actions">
@@ -1585,10 +1678,17 @@ function RerunMission({
     [fastSummary, setFastSummary] = useState(false),
     [autoScopeExpand, setAutoScopeExpand] = useState(false),
     [c2Approved, setC2Approved] = useState(false),
+    [containmentApproved, setContainmentApproved] = useState(true),
     [missionMode, setMissionMode] = useState("auto"),
     [withContext, setWithContext] = useState(true),
+    [sshUser, setSshUser] = useState(""),
+    [sshPassword, setSshPassword] = useState(""),
+    [sshPort, setSshPort] = useState("22"),
+    [sshKeyPath, setSshKeyPath] = useState(""),
     [submitting, setSubmitting] = useState(false),
     [mode, setMode] = useState<RunMode>("standard");
+  const showSshAuth = missionMode === "incident_response" || missionMode === "auto";
+  const showContainmentAuth = missionMode === "incident_response" || missionMode === "auto";
   const selectedProvider = providers.find((item) => item.id === provider);
   const submitLock = useRef(false);
 
@@ -1599,8 +1699,30 @@ function RerunMission({
     setProvider(String(source.provider || "deepseek"));
     setModel(String(source.model || ""));
     setWithContext(true);
+    // 任务模式沿用来源会话（否则应急响应会被重新自动判定，可能判成 web）
+    const rawMission = (
+      source.mission_state && typeof source.mission_state === "object"
+        ? source.mission_state
+        : source
+    ) as Record<string, unknown>;
+    setMissionMode(String(rawMission.mission_mode || "auto"));
+    // 远程处置凭据跟随来源会话，重跑时可修改/清空
+    const priorAuth = (
+      rawMission.target_auth && typeof rawMission.target_auth === "object"
+        ? rawMission.target_auth
+        : {}
+    ) as Record<string, unknown>;
+    setSshUser(String(priorAuth.user || ""));
+    setSshPassword(String(priorAuth.password || ""));
+    setSshPort(priorAuth.port ? String(priorAuth.port) : "22");
+    setSshKeyPath(String(priorAuth.key_path || ""));
     // C2 授权跟随来源会话（创建时快照）；重跑时可再确认。
     setC2Approved(targetInfoOf(source).c2_approved === true);
+    // 处置授权同样跟随来源会话；来源是应急响应时默认勾选（与新建一致）
+    setContainmentApproved(
+      rawMission.containment_approved === true
+        || String(rawMission.mission_mode || "") === "incident_response",
+    );
     // 默认沿用全局模式；来源会话自身是快速模式时跟随它
     setMode(
       targetInfoOf(source).run_mode === "fast"
@@ -1654,6 +1776,16 @@ function RerunMission({
     submitLock.current = true;
     setSubmitting(true);
     try {
+      const sshPortNumber = Number(sshPort.trim());
+      const remoteAuth = showSshAuth && sshUser.trim()
+        ? {
+            user: sshUser.trim(),
+            ...(sshPassword ? { password: sshPassword } : {}),
+            ...(sshKeyPath.trim() ? { key_path: sshKeyPath.trim() } : {}),
+            ...(Number.isInteger(sshPortNumber) && sshPortNumber > 0 && sshPortNumber !== 22
+              ? { port: sshPortNumber } : {}),
+          }
+        : null;
       const result = await api.create({
         target: target.trim(),
         goal: goal.trim(),
@@ -1664,6 +1796,9 @@ function RerunMission({
         ...(missionMode !== "auto" ? { mission_mode: missionMode } : {}),
         ...(autoScopeExpand ? { auto_scope_expand: true } : {}),
         ...(c2Approved ? { c2_approved: true } : {}),
+        // 必须显式传值：省略时后端会按 IR 默认授权推断，操作员取消勾选会被忽略
+        containment_approved: showContainmentAuth ? containmentApproved : false,
+        ...(remoteAuth ? { target_auth: remoteAuth } : {}),
         ...(provider === "qwen" || provider.startsWith("qwen::")
           ? { qwen_tool_call_mode: qwenToolMode } : {}),
         ...(withContext ? { source_session_id: source.id } : {}),
@@ -1771,6 +1906,53 @@ function RerunMission({
                 <option value="ctf">CTF 夺旗</option>
               </select>
             </label>
+            {showSshAuth && (
+              <details className="ssh-auth-block" open={Boolean(sshUser)}>
+                <summary>目标 SSH 凭据（可选，用于应急响应远程取证/处置）</summary>
+                <div className="ssh-auth-grid">
+                  <label>
+                    用户名
+                    <input
+                      value={sshUser}
+                      onChange={(event) => setSshUser(event.target.value)}
+                      placeholder="如 root / togie"
+                      autoComplete="off"
+                    />
+                  </label>
+                  <label>
+                    密码
+                    <input
+                      type="password"
+                      value={sshPassword}
+                      onChange={(event) => setSshPassword(event.target.value)}
+                      placeholder="留空则用私钥或默认密钥"
+                      autoComplete="new-password"
+                    />
+                  </label>
+                  <label>
+                    端口
+                    <input
+                      value={sshPort}
+                      onChange={(event) => setSshPort(event.target.value)}
+                      inputMode="numeric"
+                      placeholder="22"
+                    />
+                  </label>
+                  <label>
+                    私钥路径
+                    <input
+                      value={sshKeyPath}
+                      onChange={(event) => setSshKeyPath(event.target.value)}
+                      placeholder="可选，如 /root/.ssh/id_ed25519"
+                    />
+                  </label>
+                </div>
+                <small>
+                  仅在应急响应任务中生效；主机锚定本任务目标，密码经环境变量传递。
+                  凭据随任务 JSON 保存（明文）。
+                </small>
+              </details>
+            )}
             {(provider === "qwen" || provider.startsWith("qwen::")) && <label>
               工具调用难度
               <select value={qwenToolMode} onChange={(event) => setQwenToolMode(event.target.value)}>
@@ -1812,6 +1994,22 @@ function RerunMission({
                   <small>
                     标准/快速模式均生效；创建后不可在作战台补授权。需要 msfrpcd 已配置，
                     动作仍受授权范围约束。
+                  </small>
+                </span>
+              </label>
+            )}
+            {showContainmentAuth && (
+              <label className="fast-summary-toggle">
+                <input
+                  type="checkbox"
+                  checked={containmentApproved}
+                  onChange={(event) => setContainmentApproved(event.target.checked)}
+                />
+                <span>
+                  <b>授权处置（清除 / 加固 / 封禁）</b>
+                  <small>
+                    应急响应默认开启。授权后 Agent 可在封闭动作目录内删除恶意文件、
+                    打补丁、封禁 IP、重启服务；每条动作登记回滚并自动只读复测。
                   </small>
                 </span>
               </label>
@@ -1892,7 +2090,13 @@ function ApprovalDialog({
   request: Record<string, unknown> | null;
   onDecision: (
     decision: "批准" | "补充侦察" | "拒绝",
-    selection: { selected_plan_id: string; priority_order: string[] },
+    selection: {
+      selected_plan_id: string;
+      priority_order: string[];
+      target_auth?: {
+        user: string; password?: string; port?: number; key_path?: string;
+      };
+    },
   ) => Promise<void>;
 }) {
   const [submitting, setSubmitting] = useState(false);
@@ -1902,6 +2106,17 @@ function ApprovalDialog({
       : {};
   const approvalType = String(summary.approval_type || request?.approval_type || "exploitation");
   const isScopeApproval = approvalType === "scope";
+  const isContainmentApproval = approvalType === "containment";
+  const containmentPlan =
+    summary.containment_plan && typeof summary.containment_plan === "object"
+      ? (summary.containment_plan as Record<string, unknown>)
+      : {};
+  const needsRemoteAuth =
+    isContainmentApproval && summary.requires_remote_auth === true;
+  const [sshUser, setSshUser] = useState("");
+  const [sshPassword, setSshPassword] = useState("");
+  const [sshPort, setSshPort] = useState("22");
+  const [sshKeyPath, setSshKeyPath] = useState("");
   const scopeRequest = summary.scope_request && typeof summary.scope_request === "object"
     ? (summary.scope_request as Record<string, unknown>) : {};
   const options = (Array.isArray(summary.approval_options)
@@ -1922,6 +2137,10 @@ function ApprovalDialog({
     const ids = options.map((option) => option.id);
     setSelectedId(ids[0] || "");
     setPriority(ids);
+    setSshUser("");
+    setSshPassword("");
+    setSshPort("22");
+    setSshKeyPath("");
   }, [request]);
   if (!request) return null;
   const findings = Array.isArray(summary.findings) ? summary.findings : [];
@@ -1944,11 +2163,25 @@ function ApprovalDialog({
     .filter((option): option is AttackOption => Boolean(option));
   const decide = async (decision: "批准" | "补充侦察" | "拒绝") => {
     if (submitting) return;
+    const port = Number(sshPort.trim());
+    const targetAuth = needsRemoteAuth && sshUser.trim()
+      ? {
+          user: sshUser.trim(),
+          ...(sshPassword ? { password: sshPassword } : {}),
+          ...(sshKeyPath.trim() ? { key_path: sshKeyPath.trim() } : {}),
+          ...(Number.isInteger(port) && port > 0 && port !== 22 ? { port } : {}),
+        }
+      : undefined;
+    if (decision === "批准" && needsRemoteAuth && !targetAuth) {
+      toast.error("该处置需在目标主机执行：请填写 SSH 用户名与密码/私钥后再批准");
+      return;
+    }
     setSubmitting(true);
     try {
       await onDecision(decision, {
         selected_plan_id: selectedId,
         priority_order: priority,
+        ...(targetAuth ? { target_auth: targetAuth } : {}),
       });
     } finally {
       setSubmitting(false);
@@ -1966,9 +2199,17 @@ function ApprovalDialog({
           <header>
             <span><ShieldAlert size={21} /></span>
             <div>
-              <Dialog.Title>{isScopeApproval ? "授权范围人工审批" : "攻击阶段人工审批"}</Dialog.Title>
+              <Dialog.Title>
+                {isContainmentApproval
+                  ? "处置授权人工审批"
+                  : isScopeApproval ? "授权范围人工审批" : "攻击阶段人工审批"}
+              </Dialog.Title>
               <Dialog.Description>
-                {isScopeApproval ? "Orchestrator 请求将新目标纳入有效授权范围" : "Orchestrator 请求进入 EXPLOITATION 阶段"}
+                {isContainmentApproval
+                  ? "Orchestrator 请求在目标主机/本机执行处置动作（清除、加固、隔离）"
+                  : isScopeApproval
+                    ? "Orchestrator 请求将新目标纳入有效授权范围"
+                    : "Orchestrator 请求进入 EXPLOITATION 阶段"}
               </Dialog.Description>
             </div>
           </header>
@@ -1992,6 +2233,98 @@ function ApprovalDialog({
                 </MarkdownContent>
               </div>
             </section>
+            {isContainmentApproval && (
+              <section>
+                <h3>处置方案</h3>
+                <div className="approval-plan">
+                  <div>
+                    <CircleDot size={13} />
+                    <span>
+                      动作：<code>{String(containmentPlan.kind || "—")}</code>
+                      {" → "}
+                      <code>{String(containmentPlan.target || "—")}</code>
+                    </span>
+                  </div>
+                  {Boolean(containmentPlan.command) && (
+                    <div><CircleDot size={13} /><span>命令：<code>{String(containmentPlan.command)}</code></span></div>
+                  )}
+                  <div>
+                    <CircleDot size={13} />
+                    <span>
+                      执行位置：{containmentPlan.remote ? "目标主机（SSH）" : "本机"}
+                      {" · "}可逆：{containmentPlan.reversible ? "是" : "否"}
+                    </span>
+                  </div>
+                  <div>
+                    <CircleDot size={13} />
+                    <span>
+                      回滚：{containmentPlan.rollback
+                        ? <code>{String(containmentPlan.rollback)}</code>
+                        : "不可逆"}
+                    </span>
+                  </div>
+                  <div>
+                    <CircleDot size={13} />
+                    <span>
+                      复测：{containmentPlan.verify_command
+                        ? <code>{String(containmentPlan.verify_command)}</code>
+                        : "未定义（执行后不自动复测）"}
+                    </span>
+                  </div>
+                </div>
+                <p className="approval-help">
+                  批准后本任务后续处置动作不再逐条询问（仍受封闭动作目录、范围校验与审计链约束）；
+                  执行后自动只读复测，复测不通过会在任务记录中标记。
+                </p>
+              </section>
+            )}
+            {needsRemoteAuth && (
+              <section>
+                <h3>目标 SSH 凭据（必填）</h3>
+                <p className="approval-help">
+                  处置必须在目标主机执行：填写凭据后随本次批准提交（不写入会话消息），
+                  仅保存在任务状态中；主机固定为任务目标，不可修改。
+                </p>
+                <div className="approval-auth-grid">
+                  <label>
+                    用户名
+                    <input
+                      value={sshUser}
+                      onChange={(event) => setSshUser(event.target.value)}
+                      placeholder="如 root / togie"
+                      autoComplete="off"
+                    />
+                  </label>
+                  <label>
+                    密码
+                    <input
+                      type="password"
+                      value={sshPassword}
+                      onChange={(event) => setSshPassword(event.target.value)}
+                      placeholder="留空则用私钥"
+                      autoComplete="new-password"
+                    />
+                  </label>
+                  <label>
+                    端口
+                    <input
+                      value={sshPort}
+                      onChange={(event) => setSshPort(event.target.value)}
+                      inputMode="numeric"
+                      placeholder="22"
+                    />
+                  </label>
+                  <label>
+                    私钥路径
+                    <input
+                      value={sshKeyPath}
+                      onChange={(event) => setSshKeyPath(event.target.value)}
+                      placeholder="可选，如 /root/.ssh/id_ed25519"
+                    />
+                  </label>
+                </div>
+              </section>
+            )}
             {!isScopeApproval && findings.length > 0 && (
               <section>
                 <h3>侦察依据</h3>
@@ -2015,7 +2348,7 @@ function ApprovalDialog({
                 </div>
               </section>
             )}
-            {!isScopeApproval && orderedOptions.length > 0 && (
+            {!isScopeApproval && !isContainmentApproval && orderedOptions.length > 0 && (
               <section>
                 <h3>选择攻击方案并调整优先级</h3>
                 <p className="approval-help">单击方案完成选择；使用箭头调整候选方案执行优先级。</p>
@@ -2061,7 +2394,7 @@ function ApprovalDialog({
                 </div>
               </section>
             )}
-            {!isScopeApproval && plans.length > 0 && (
+            {!isScopeApproval && !isContainmentApproval && plans.length > 0 && (
               <section>
                 <h3>拟执行计划</h3>
                 <div className="approval-plan">
@@ -2089,7 +2422,7 @@ function ApprovalDialog({
             >
               拒绝
             </button>
-            {!isScopeApproval && <button
+            {!isScopeApproval && !isContainmentApproval && <button
               className="approval-recon"
               disabled={submitting}
               onClick={() => void decide("补充侦察")}
@@ -2101,7 +2434,9 @@ function ApprovalDialog({
               disabled={submitting || (orderedOptions.length > 0 && !selectedId)}
               onClick={() => void decide("批准")}
             >
-              <CheckCircle2 size={16} /> {isScopeApproval ? "批准范围" : "批准攻击"}
+              <CheckCircle2 size={16} /> {isContainmentApproval
+                ? "授权并执行"
+                : isScopeApproval ? "批准范围" : "批准攻击"}
             </button>
           </footer>
         </Dialog.Content>
@@ -3284,29 +3619,34 @@ function ConsoleApp() {
             const approvalType = summary && typeof summary === "object"
               ? String((summary as Record<string, unknown>).approval_type || "exploitation")
               : "exploitation";
-            setDetail((value) => approvalType === "scope"
-              ? { ...value, scope_approval_status: "pending", scope_approval_decision: "" }
-              : {
-                  ...value,
-                  exploitation_approved: false,
-                  exploitation_approval_status: "pending",
-                  exploitation_approval_decision: "",
-                });
+            // 处置授权不影响 exploitation/scope 状态徽章
+            if (approvalType !== "containment") {
+              setDetail((value) => approvalType === "scope"
+                ? { ...value, scope_approval_status: "pending", scope_approval_decision: "" }
+                : {
+                    ...value,
+                    exploitation_approved: false,
+                    exploitation_approval_status: "pending",
+                    exploitation_approval_decision: "",
+                  });
+            }
           }
           if (eventKind === "approval_resolved") {
             setPendingApproval(null);
             const decision = String(payload.decision || "");
             const approvalType = String(payload.approval_type || "exploitation");
-            setDetail((value) => approvalType === "scope"
-              ? { ...value, scope_approval_status: payload.approved === true ? "approved" : "denied", scope_approval_decision: decision }
-              : {
-                  ...value,
-                  exploitation_approved: payload.approved === true,
-                  exploitation_approval_status: payload.approved === true
-                    ? "approved"
-                    : decision.includes("补充侦察") ? "recon_requested" : "denied",
-                  exploitation_approval_decision: decision,
-                });
+            if (approvalType !== "containment") {
+              setDetail((value) => approvalType === "scope"
+                ? { ...value, scope_approval_status: payload.approved === true ? "approved" : "denied", scope_approval_decision: decision }
+                : {
+                    ...value,
+                    exploitation_approved: payload.approved === true,
+                    exploitation_approval_status: payload.approved === true
+                      ? "approved"
+                      : decision.includes("补充侦察") ? "recon_requested" : "denied",
+                    exploitation_approval_decision: decision,
+                  });
+            }
           }
           if (eventKind === "report_ready")
             setDetail((value) => ({
@@ -4037,6 +4377,50 @@ function ConsoleApp() {
                   FLAG<code>{detail.flag}</code>
                 </div>
               )}
+              {String(detail.mission_mode || "") === "incident_response" && (
+                <div className="containment-status">
+                  <header>
+                    <span>处置授权</span>
+                    <em className={detail.containment_approved ? "on" : ""}>
+                      {detail.containment_approved ? "已授权" : "未授权"}
+                    </em>
+                  </header>
+                  <p>
+                    {detail.containment_approved
+                      ? "创建任务时已授权：Agent 可在封闭动作目录内执行清除/加固/封禁，逐条留证与回滚，执行后自动只读复测。"
+                      : "创建任务时未授权：Agent 只能预览处置方案，不会修改目标。需重跑任务并勾选「授权处置」。"}
+                  </p>
+                  {(() => {
+                    const actions = (detail.containment_actions || []) as {
+                      kind?: string; target?: string; remote?: boolean;
+                      result?: { returncode?: number | null };
+                      verification?: { passed?: boolean } | null;
+                    }[];
+                    if (!actions.length) return null;
+                    return (
+                      <div className="containment-actions-mini">
+                        {actions.slice(-4).reverse().map((item, index) => {
+                          const verified = item.verification?.passed === true;
+                          return (
+                            <div key={`${item.kind}:${item.target}:${index}`}>
+                              <code>{String(item.kind || "—")}</code>
+                              <span title={String(item.target || "")}>
+                                {String(item.target || "—")}
+                              </span>
+                              <em className={verified ? "ok" : "bad"}>
+                                {verified ? "复测通过" : "未通过"}
+                              </em>
+                            </div>
+                          );
+                        })}
+                        {actions.length > 4 && (
+                          <small>共 {actions.length} 条，完整记录见任务 JSON 审计链</small>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
             </section>
             <section className="side-section activity-section">
               <div className="side-title">
@@ -4155,8 +4539,16 @@ function ConsoleApp() {
               return;
             }
             setPendingApproval(null);
+            const approvalKind = String(
+              ((pendingApproval?.scan_summary as Record<string, unknown> | undefined)
+                ?.approval_type) || "exploitation",
+            );
             toast.success(
-              decision === "批准" ? "已批准攻击阶段" : `已提交：${decision}`,
+              decision === "批准"
+                ? approvalKind === "containment"
+                  ? "已授权处置执行"
+                  : approvalKind === "scope" ? "已批准授权范围" : "已批准攻击阶段"
+                : `已提交：${decision}`,
             );
           } catch (err) {
             toast.error(`审批提交失败：${String(err)}`);
