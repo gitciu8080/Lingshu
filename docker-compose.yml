@@ -1,0 +1,103 @@
+# 灵枢 Docker Compose 编排
+# ============================================================
+# 单服务 + 6 个持久卷。为什么必须单副本：
+#   - 启动时会把「非本进程持有的 active 会话」改写为 interrupted
+#     （api.py lifespan → retention.reconcile_orphan_sessions），
+#     两个副本会互相把对方的会话标死；
+#   - _active_sessions / _resident / 持久化队列全在进程内存；
+#   - Milvus Lite 是单进程文件锁。
+#   因此 deploy.replicas 固定 1，且不要 --scale。
+#
+# 卷要求：**必须本地块设备**（宿主 ext4/xfs）。放到 NFS/SMB/9p(如
+# /mnt/c) 上时 SQLite WAL 与 Milvus flock 都不可靠，会写坏数据。
+#
+# 用法：
+#   cp .env.example .env && vi .env        # 至少改 LINGSHU_SUPERADMIN_PASSWORD
+#   docker compose up -d
+#   docker compose logs -f lingshu
+# ============================================================
+
+services:
+  lingshu:
+    image: ${LINGSHU_IMAGE:-lingshu/app:2.5.0}
+    container_name: lingshu
+    restart: unless-stopped
+
+    # tini 作为 PID 1：应用用 setsid 派生子进程组（scoped_shell），
+    # 没有 init 时这些子进程被 docker stop 之后会留成僵尸。
+    init: true
+
+    # 应用自身 timeout_graceful_shutdown=5s，叠加常驻会话容器（默认 16 个）
+    # 的 MCP/专家句柄关闭。给足 30s，避免被 SIGKILL 硬切导致 checkpoint 半写。
+    stop_grace_period: 30s
+
+    ports:
+      # 只绑本机：公网访问请走反向代理（当前 CORS 允许全部来源，
+      # 直接暴露等于把控制台交给任意人）。需要局域网访问改成 "8080:8080"。
+      - "${LINGSHU_BIND:-127.0.0.1}:8080:8080"
+
+    env_file:
+      - .env
+
+    environment:
+      # 容器内固定项（覆盖 .env 中的同名值，避免客户误配）
+      PYTHONUNBUFFERED: "1"
+      LINGSHU_ANTSWORD_AUTOSTART: "0"
+      LINGSHU_QUARANTINE_DIR: /app/WorkDir/containment/quarantine
+      LINGSHU_CONTAINMENT_BACKUP_DIR: /app/WorkDir/containment/backup
+
+    volumes:
+      # ── 必须：账号、会话索引、token 用量、模型加密配置与 Fernet 密钥 ──
+      # model_api.key 丢失 = 所有 API Key 无法解密，务必纳入备份。
+      - ./volumes/data:/app/data
+      # ── 必须：权威 MissionState JSON + RAG 向量库（Milvus Lite 目录）──
+      - ./volumes/taskmemory:/app/.TaskMemory
+      # ── 必须：会话工作区 + artifacts + trash ──
+      # trash 必须与 sessions 同卷：retention 用 os.replace 做零拷贝搬移，
+      # 跨设备会 EXDEV 失败（清理静默失效）。
+      - ./volumes/workdir:/app/WorkDir
+      # ── 建议：用户可见产物 ──
+      - ./volumes/reports:/app/.Reports
+      - ./volumes/longmemory:/app/.LongMemory
+      # ── 建议：知识库语料（运行时会写冷记忆归档，不能只读挂载）──
+      - ./volumes/rag:/app/.RAG
+
+    # 安全工具需要的能力：
+    #   NET_RAW   → nmap SYN 扫描、tcpdump 抓包
+    #   NET_ADMIN → iptables 处置动作（IR 封禁/解封）
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+
+    # Chromium 截图需要足够共享内存（代码已带 --disable-dev-shm-usage，
+    # 但 1gb 能避免部分页面渲染崩溃）
+    shm_size: 1gb
+
+    # 资源上限：按现场机器调整。常驻会话容器（LINGSHU_SESSION_RESIDENT_MAX）
+    # 每个持有 models/experts/workspace，是主要内存来源。
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 8g
+    #       cpus: "4"
+
+    healthcheck:
+      # /api/version 在 _AUTH_SKIP_PATHS 里，免鉴权且不依赖数据库就绪
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/version"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+    # 禁止水平扩展（见文件头说明）。compose 不强制，但写在这里作为
+    # 部署者的显式提醒。
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: unless-stopped
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"

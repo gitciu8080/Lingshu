@@ -25,9 +25,16 @@ def _lookup_is_superadmin(user_id: int) -> bool:
         return False
 
 
-def _load_dotenv(dotenv_path: str | Path = ".env") -> None:
-    """加载 .env 文件到 os.environ（不覆盖已有的环境变量）。"""
-    path = Path(dotenv_path).resolve()
+def _load_dotenv(dotenv_path: str | Path | None = None) -> None:
+    """加载 .env 文件到 os.environ（不覆盖已有的环境变量）。
+
+    默认路径按**项目根**解析（`core/../.env`），不依赖进程 CWD——容器内
+    `WORKDIR /app` 之外的任意目录启动、systemd 无 WorkingDirectory 时都能
+    读到配置。显式传参时仍以调用方为准。
+    """
+    path = Path(dotenv_path).expanduser().resolve() if dotenv_path is not None else (
+        Path(__file__).resolve().parent.parent / ".env"
+    )
     if not path.is_file():
         return
     with path.open("r", encoding="utf-8") as f:
@@ -102,7 +109,9 @@ class RuntimeConfig:
     # ── Qwen (llama.cpp OpenAI 兼容) ──
     qwen_api_key: str = ""
     qwen_base_url: str = "http://10.8.128.100:8200/v1"
-    qwen_model: str = "/mnt/nvme0n1p1/llama.cppModels/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+    # 默认留空：具体模型名/GGUF 路径因部署而异，由 QWEN_MODEL 或 Web 界面配置。
+    # （此前写死作者机器上的 /mnt/nvme0n1p1/... 路径，其他环境一律错误）
+    qwen_model: str = ""
     # llama.cpp repeat_penalty：>1.0 惩罚重复 token，越高抑制越强。
     # 默认保持温和惩罚；显式配置超过 1.2 仅告警，不静默篡改操作员配置。
     qwen_repeat_penalty: float = 1.08

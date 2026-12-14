@@ -1,0 +1,71 @@
+# 灵枢容器构建上下文排除清单
+# ============================================================
+# 目标：镜像里只放「代码 + 静态资源」，不放运行时数据与巨型二进制品。
+# 特别注意：data/ 与 .TaskMemory/ 含真实用户数据与加密密钥，**绝不能**
+# 进镜像（否则客户交付的镜像里带着本机的账号与 API Key）。
+
+# ── 版本控制与编辑器 ──
+.git
+.gitignore
+.idea
+.vscode
+.zcode
+.codex
+.opencode
+.qwen
+.reasonix
+.pytest_cache
+.agents
+
+# ── 运行时数据（必须由卷提供）──
+WorkDir
+data
+.TaskMemory
+.LongMemory
+.Reports
+.RAG
+__pycache__
+*.py[cod]
+
+# ── 构建产物（前端在 node 阶段重新构建）──
+webui/node_modules
+webui/dist
+**/node_modules
+
+# ── 随包但本镜像不需要的重型内容 ──
+# AntSword：207MB Electron + 97MB 面板源码，容器内已用
+# LINGSHU_ANTSWORD_AUTOSTART=0 关闭，装进来纯占体积。
+Tools/AntSword-Loader-v4.0.3-linux-x64
+Tools/antSword-2.1.16
+# Volatility 2 随仓库分发（56MB），容器内缺 python2 时用不上；
+# 保留 vol.py 主程序与必要插件，但排除其测试/文档/样本。
+Tools/volatility/test*
+Tools/volatility/**/*.pcap*
+Tools/volatility/**/test*
+Tools/intelpwn/exploits
+# 论文/文档/历史快照
+lunwen
+docs
+frontend/index.html.bak2
+*.bak
+*.bak2
+*.patch
+
+# ── 测试与开发工具（镜像内不跑单测）──
+tests
+.pytest_cache
+
+# ── 本地脚本（含硬编码本机路径）──
+scripts/workbench_web.sh
+model_management_migration.patch
+serveo2.log
+git
+.htaccess
+
+# ── 本方案新增的编排文件（不进镜像本体）──
+docker-compose.yml
+docker-compose.*.yml
+volumes
+Dockerfile
+Dockerfile.tools
+.dockerignore

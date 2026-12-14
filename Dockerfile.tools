@@ -1,0 +1,101 @@
+# 灵枢 · 工具厚层（tools image）
+# ============================================================
+# 这一层只装「安全工具 + 系统运行库」，不装项目代码与 Python 依赖。
+# 应用层 Dockerfile 从本镜像 FROM 出来，因此本层重建频率低（工具升级时
+# 才需要 --no-cache 重跑），应用改动只重建顶部薄层。
+#
+# 为什么必须同容器：scoped_shell 用 asyncio.create_subprocess_shell 在
+# **本进程命名空间内**执行命令（Tools/tooling.py:_run_scoped_command），
+# 工具必须与 Python 进程共享文件系统与网络命名空间。sidecar 方案需要
+# 改造整条命令执行链路，不在本轮范围。
+#
+# 构建：
+#   docker build -f Dockerfile.tools -t lingshu/tools:2.5.0 .
+#   或 scripts/build-images.sh（推荐，会自动传版本号）
+# ============================================================
+FROM kalilinux/kali-linux-headless:latest
+
+LABEL org.opencontainers.image.title="Lingshu Tools Layer"
+LABEL org.opencontainers.image.description="Safety tooling layer for Lingshu (nmap/msf/sqlmap/...)"
+
+ENV DEBIAN_FRONTEND=noninteractive
+# 容器内以 root 跑安全工具（SYN 扫描 / tcpdump / iptables 需要特权），
+# 但要避免 apt 交互式提问与 man-db 触发。
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# ── 1. 系统运行库与构建依赖 ─────────────────────────────────
+# Pango/Cairo：WeasyPrint PDF 渲染（Tools/WeasyReport.py）
+# fonts-noto-cjk：中文 PDF 兜底字体（项目另内置 MSYH）
+# build-essential + gmp/mpfr/mpc：fpylll / gmpy2 / cysignals 需要编译
+# nodejs/npm：Mermaid 渲染（Tools/WeasyReport.py 调 render.js）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl wget git procps psmisc \
+        build-essential pkg-config \
+        libgmp-dev libmpfr-dev libmpc-dev libssl-dev libffi-dev \
+        python3 python3-venv python3-dev python3-pip \
+        libpango-1.0-0 libpangocairo-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 \
+        fontconfig fonts-noto-cjk shared-mime-info \
+        nodejs npm \
+        tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-chi-tra \
+        poppler-utils p7zip-full file binutils \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── 2. 侦察 / Web / 凭据 ────────────────────────────────────
+# 这些是 Web 任务的主线能力；缺任何一个都会让对应 Agent 能力降级为
+# "工具缺失"（config/tool_catalog.json 会在系统工具状态页标 missing）。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        nmap masscan dnsutils \
+        sqlmap ffuf gobuster feroxbuster dirb \
+        nikto whatweb wpscan commix \
+        hydra \
+        subfinder \
+        apktool \
+    ; rm -rf /var/lib/apt/lists/* || true
+
+# ── 3. 取证 / 逆向 / 抓包 ───────────────────────────────────
+# tcpdump/tshark 需要 NET_RAW（compose 已声明 cap_add）。
+# radare2/gdb/ropper 供 Reserve；binwalk/foremost/steghide 供取证。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        tcpdump tshark tshark-common \
+        binwalk foremost \
+        radare2 gdb ropper \
+        steghide stegseek zbar-tools \
+        strace \
+        yara \
+    ; rm -rf /var/lib/apt/lists/* || true
+
+# ── 4. 浏览器（截图证据）─────────────────────────────────────
+# Tools/WebShot.py 优先找 chromium/chromium-browser/google-chrome。
+# 容器内需要 --no-sandbox（代码已带）与足够 /dev/shm（compose 设 1gb）。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        chromium \
+    ; rm -rf /var/lib/apt/lists/* || true
+
+# ── 5. Metasploit（C2 通道 / msfvenom）───────────────────────
+# 体积较大（~1GB），但 C2 作战台与 msfconsole 直接依赖它。
+# 若客户明确不用 C2，可注释掉本节以减小镜像。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        metasploit-framework \
+    ; rm -rf /var/lib/apt/lists/* || true
+
+# ── 6. 应急响应取证（可选，Kali 新版可能已移除 plaso）────────
+# 用 || true 容错：装不上只影响 Hunt/Detect 的时间线能力，不阻断构建。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        plaso-python3 python2 \
+    ; rm -rf /var/lib/apt/lists/* || true
+
+# ── 7. 健康自检：把「装了哪些工具」固化进构建日志 ─────────────
+# 便于现场排查"某个能力为什么 missing"。
+RUN echo "=== Lingshu tools layer inventory ===" \
+    && for c in nmap masscan sqlmap ffuf gobuster feroxbuster nikto whatweb wpscan \
+                hydra subfinder apktool tcpdump tshark binwalk radare2 gdb ropper \
+                yara chromium msfconsole tesseract node 7z python2 plaso; do \
+         if command -v "$c" >/dev/null 2>&1; then echo "  [ok]      $c"; \
+         else echo "  [missing] $c"; fi; \
+       done \
+    && echo "=== end inventory ==="
+
+# 工具层不需要 CMD；应用层会覆盖。
+CMD ["/bin/bash"]

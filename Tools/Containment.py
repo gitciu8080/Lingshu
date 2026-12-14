@@ -27,7 +27,13 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 DEFAULT_TIMEOUT = 45
-BACKUP_DIR = "/tmp/lingshu-backup"
+# 备份目录：默认 /tmp（容器内不持久，重启即丢）；生产/容器部署用
+# LINGSHU_CONTAINMENT_BACKUP_DIR 指到持久卷（如 /app/WorkDir/containment-backup）。
+BACKUP_DIR = os.getenv("LINGSHU_CONTAINMENT_BACKUP_DIR", "").strip() or "/tmp/lingshu-backup"
+# 隔离目录：容器内 rootfs 可写即可；也可指到持久卷以便跨重启回溯。
+DEFAULT_QUARANTINE_DIR = (
+    os.getenv("LINGSHU_QUARANTINE_DIR", "").strip() or "/var/quarantine"
+)
 MAX_PATCH_BYTES = 64 * 1024
 
 
@@ -272,7 +278,7 @@ def build_plan(
     kind: str,
     target: Any,
     *,
-    quarantine_dir: str = "/var/quarantine",
+    quarantine_dir: str = DEFAULT_QUARANTINE_DIR,
     patch_content: str = "",
     file_mode: str = "",
     remote: RemoteTarget | None = None,
@@ -477,7 +483,7 @@ def preview(
     kind: str,
     target: Any,
     *,
-    quarantine_dir: str = "/var/quarantine",
+    quarantine_dir: str = DEFAULT_QUARANTINE_DIR,
     patch_content: str = "",
     file_mode: str = "",
     remote: RemoteTarget | None = None,
