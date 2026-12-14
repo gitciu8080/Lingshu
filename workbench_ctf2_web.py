@@ -169,7 +169,10 @@ class Config:
     lingshu_user: str = os.environ.get("LINGSHU_USER", "admin")
     lingshu_pass: str = os.environ.get("LINGSHU_PASS", "gdcp@2026")
     provider: str = os.environ.get("CTF2_LLM_PROVIDER", "deepseek")
+    # model：思考档位（Low/Min/Max，供灵枢映射思考强度）
     model: str = os.environ.get("CTF2_MODEL_LEVEL", "Min")
+    # model_name：具体模型名（如 deepseek-flash）；为空则用供应商默认模型
+    model_name: str = os.environ.get("CTF2_MODEL_NAME", "")
     mode: str = os.environ.get("CTF2_MODE", "fast")
     fast_summary: str = os.environ.get("CTF2_FAST_SUMMARY", "0")
     nssctf_token: str = os.environ.get("NSSCTF_AGENT_TOKEN", "")
@@ -187,8 +190,8 @@ class Config:
             if CONFIG_FILE.is_file():
                 data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
                 for key in ("ctf2_token", "lingshu_url", "lingshu_user",
-                            "lingshu_pass", "provider", "model", "mode",
-                            "fast_summary", "nssctf_token",
+                            "lingshu_pass", "provider", "model", "model_name",
+                            "mode", "fast_summary", "nssctf_token",
                             "agwars_model_group", "agwars_model_url",
                             "agwars_model_name", "nwpucat_join_code"):
                     value = str(data.get(key) or "").strip()
@@ -202,7 +205,8 @@ class Config:
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         payload = {k: getattr(self, k) for k in (
             "ctf2_token", "lingshu_url", "lingshu_user", "lingshu_pass",
-            "provider", "model", "mode", "fast_summary", "nssctf_token",
+            "provider", "model", "model_name", "mode", "fast_summary",
+            "nssctf_token",
             "agwars_model_group", "agwars_model_url", "agwars_model_name",
             "nwpucat_join_code")}
         tmp = CONFIG_FILE.with_suffix(".tmp")
@@ -329,7 +333,8 @@ def args_like(cfg: Config, challenge_id: str, *, no_submit: bool = False):
     from types import SimpleNamespace
 
     return SimpleNamespace(
-        provider=cfg.provider, model=cfg.model, timeout=1800,
+        provider=cfg.provider, model=cfg.model,
+        model_name=getattr(cfg, "model_name", ""), timeout=1800,
         environment_polls=24, environment_poll_interval=5,
         practice_id="", source="all", no_submit=no_submit,
         keep_env=False, challenge_id=challenge_id,
@@ -515,6 +520,8 @@ class ConfigIn(BaseModel):
     lingshu_pass: str | None = None
     provider: str | None = None
     model: str | None = None
+    # 具体模型名；显式传空串表示"用供应商默认"（区别于不传 = 不修改）
+    model_name: str | None = None
     mode: str | None = None
     fast_summary: str | None = None
     nssctf_token: str | None = None
@@ -616,7 +623,8 @@ async def api_state():
         "configured": bool(cfg.ctf2_token),
         "agent": agent,
         "config": {"lingshu_url": cfg.lingshu_url, "provider": cfg.provider,
-                   "model": cfg.model, "mode": cfg.mode,
+                   "model": cfg.model, "model_name": getattr(cfg, "model_name", ""),
+                   "mode": cfg.mode,
                    "fast_summary": getattr(cfg, "fast_summary", "0") == "1"},
         "providers": providers,
         "jobs": jobs[:50],
@@ -668,6 +676,9 @@ async def api_config(data: ConfigIn):
         cfg.nssctf_token = data.nssctf_token.strip()
     if data.fast_summary is not None:
         cfg.fast_summary = "1" if data.fast_summary.strip().lower() in ("1", "true", "yes", "on") else "0"
+    # 具体模型名允许显式清空（回退供应商默认），所以单独处理
+    if data.model_name is not None:
+        cfg.model_name = data.model_name.strip()
     for field_name in ("lingshu_url", "lingshu_user", "lingshu_pass",
                        "provider", "model", "mode"):
         value = getattr(data, field_name)
@@ -2598,10 +2609,14 @@ border-radius:10px;padding:20px}
       <label>灵枢用户<input type="text" id="c-user"></label>
       <label>灵枢密码<input type="password" id="c-pass"></label>
     </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
       <label>默认供应商（来自你的模型池）
         <select id="c-provider"><option value="">（刷新后自动填充）</option></select></label>
-      <label>默认级别<select id="c-model"><option>Min</option><option>Max</option><option>Low</option></select></label>
+      <label>默认模型
+        <select id="c-modelname"><option value="">（供应商默认）</option></select></label>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <label>思考档位<select id="c-model"><option>Min</option><option>Max</option><option>Low</option><option>Medium</option></select></label>
       <label>默认模式<select id="c-mode2"><option value="fast">fast</option><option value="standard">standard</option></select></label>
     </div>
     <label class="mini" style="display:flex;align-items:center;gap:6px">
@@ -2630,6 +2645,24 @@ const jobStreams = {};
 
 function esc(s){return String(s ?? "").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
 
+// 模型下拉随供应商联动：选项来自 /api/state 的 providers[].models。
+// 空值 = 供应商默认模型（保持向后兼容）。
+let LAST_STATE = {providers: []};
+function renderModelOptions(st, providerId, selected){
+  LAST_STATE = st || LAST_STATE;
+  const sel = $("c-modelname");
+  if (!sel) return;
+  const prov = (LAST_STATE.providers || []).find(p => p.id === providerId);
+  const models = (prov && prov.models) || [];
+  const keep = selected !== undefined ? selected : sel.value;
+  sel.innerHTML =
+    '<option value="">（供应商默认）</option>' +
+    models.map(m => '<option value="' + esc(m) + '">' + esc(m) + "</option>").join("");
+  if (keep && !models.includes(keep))
+    sel.innerHTML += '<option value="' + esc(keep) + '">' + esc(keep) + "（当前值）</option>";
+  sel.value = keep || "";
+}
+
 async function refreshState(){
   try{
     const st = await (await fetch("/api/state")).json();
@@ -2654,6 +2687,8 @@ async function refreshState(){
     if (current && !provs.some(p => p.id === current))
       sel.innerHTML += '<option value="' + esc(current) + '">' + esc(current) + "（当前值）</option>";
     sel.value = current || (provs[0] ? provs[0].id : "");
+    // 模型下拉：随供应商联动（首次渲染用已保存的 model_name）
+    renderModelOptions(st, current || sel.value, st.config.model_name || "");
     renderJobs(st.jobs || []);
     renderAuto(st.auto || {});
     renderQueue(st.queue || {items: []});
@@ -2839,6 +2874,8 @@ async function saveConfig(){
     lingshu_pass: $("c-pass").value || null,
     provider: $("c-provider").value || null,
     model: $("c-model").value || null,
+    // 显式传（含空串）：空串表示"用供应商默认"，与不传=不修改不同
+    model_name: $("c-modelname").value,
     mode: $("c-mode2").value || null,
     fast_summary: $("c-fastsummary").checked ? "1" : "0",
   };
@@ -3193,6 +3230,10 @@ function renderJobsStateless(job){
     refreshState();
   }
 }
+// 供应商切换 → 模型下拉跟着换（清空已选，回退该供应商默认）
+$("c-provider").addEventListener("change", () => {
+  renderModelOptions(LAST_STATE, $("c-provider").value, "");
+});
 refreshState();
 setInterval(refreshState, 15000);
 setInterval(() => { if (activeTab === "nss") nssRefresh(); }, 8000);

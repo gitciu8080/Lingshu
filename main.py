@@ -327,13 +327,17 @@ def build_final_mission_title(mission: MissionState) -> str:
 # 各角色 ReAct 最大迭代数（按目标类型）。
 # 这只是单次 Agent 回复的防失控上限，不限制任务的调度次数或工具调用次数。
 _ROLE_BASE_BUDGET = {
-    "network": {"recon": 26, "attack": 28, "reserve": 22, "brain": 16, "hunt": 26, "detect": 22},
-    "archive": {"recon": 22, "attack": 28, "reserve": 28, "brain": 16, "hunt": 32, "detect": 26},
-    "single_file": {"recon": 16, "attack": 24, "reserve": 24, "brain": 14, "hunt": 24, "detect": 20},
-    "directory": {"recon": 22, "attack": 28, "reserve": 26, "brain": 16, "hunt": 30, "detect": 26},
+    "network": {"recon": 26, "attack": 28, "reserve": 22, "brain": 16, "hunt": 26, "detect": 22, "captain": 24},
+    "archive": {"recon": 22, "attack": 28, "reserve": 28, "brain": 16, "hunt": 32, "detect": 26, "captain": 22},
+    "single_file": {"recon": 16, "attack": 24, "reserve": 24, "brain": 14, "hunt": 24, "detect": 20, "captain": 20},
+    "directory": {"recon": 22, "attack": 28, "reserve": 26, "brain": 16, "hunt": 30, "detect": 26, "captain": 22},
 }
 
 _ITER_BUDGET_MIN, _ITER_BUDGET_MAX = 12, 40
+# 快速模式指挥官单独上限：一次回复里要反复 spawn/check/收尾，专家干得越久
+# 消耗越多轮。8734a1cf（pwdFree 堆题）在 15 轮上限下被 max_iters 掐死——
+# 4 次派工里有 7 次 check_experts 轮询，预算被"等专家"吃掉。
+_ITER_BUDGET_MAX_CAPTAIN = 48
 # 取证类角色（hunt/detect）单独放宽上限：大型应急响应要把日志/进程/网络/文件
 # 清单都翻一遍，40 轮在大目录取证里不够用。
 _FORENSIC_ROLES = frozenset({"hunt", "detect"})
@@ -371,8 +375,12 @@ def _max_react_iters(
     if complexity == "simple":
         base = max(_ITER_BUDGET_MIN, int(base * 0.65))
         upper = 24
+    elif role in _FORENSIC_ROLES:
+        upper = _ITER_BUDGET_MAX_FORENSIC
+    elif role == "captain":
+        upper = _ITER_BUDGET_MAX_CAPTAIN
     else:
-        upper = _ITER_BUDGET_MAX_FORENSIC if role in _FORENSIC_ROLES else _ITER_BUDGET_MAX
+        upper = _ITER_BUDGET_MAX
     return max(_ITER_BUDGET_MIN, min(upper, base + plan_bonus + thinking_adjust))
 
 
@@ -4170,7 +4178,12 @@ async def run_mission(
                 scope_registry=scope_registry,
                 nss_context=nss_context,
                 slab_context=slab_context,
-                max_iters=15,
+                # 指挥官预算按目标类型/复杂度/思考档计算（原为硬编码 15）：
+                # 一次回复里要反复 spawn_expert + check_experts，专家干得越久
+                # 消耗越多轮，固定 15 轮在中等难度题上会被 max_iters 掐死。
+                max_iters=_max_react_iters(
+                    target_spec.kind, "captain", complexity, thinking=model_ver,
+                ),
                 offloader=mission_runtime.workspace,
                 context_config=_role_context("orchestrator"),
                 state=(

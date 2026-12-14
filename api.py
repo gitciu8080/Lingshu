@@ -3714,6 +3714,18 @@ async def get_session_detail(session_id: str, current_user: dict = Depends(get_c
         target_info["exploitation_approved"] = bool(
             mission_state["exploitation_approved"]
         )
+    # 会话累计 Token 用量：控制台会话条直接展示，避免前端再发一次请求
+    try:
+        from core.token_usage import session_usage
+
+        session["token_usage"] = await asyncio.to_thread(
+            session_usage, int(current_user["id"]), session_id,
+        )
+    except Exception:  # noqa: BLE001 — 用量统计失败不影响会话详情
+        session["token_usage"] = {
+            "session_id": session_id, "calls": 0,
+            "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+        }
     # v0.3.0：Workspace v2 摘要（不暴露宿主绝对路径）
     session["workspace"] = _workspace_summary(
         get_workspace_service(), session["user_id"], session_id,

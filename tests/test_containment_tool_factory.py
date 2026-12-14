@@ -96,3 +96,43 @@ class PromptTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TokenUsageSummaryTest(unittest.TestCase):
+    """会话级 Token 用量：控制台会话条直接展示，不能因无记录而报错。"""
+
+    def test_empty_session_returns_zeros(self) -> None:
+        from core.token_usage import session_usage
+
+        data = session_usage(999999, "no-such-session")
+        self.assertEqual(data["total_tokens"], 0)
+        self.assertEqual(data["calls"], 0)
+
+    def test_blank_session_id_returns_zeros(self) -> None:
+        from core.token_usage import session_usage
+
+        data = session_usage(1, "")
+        self.assertEqual(data["total_tokens"], 0)
+        self.assertEqual(data["session_id"], "")
+
+    def test_total_is_input_plus_output(self) -> None:
+        # 用量表存 users.db：把 core.auth.DB_PATH 指到临时库，避免污染真实数据
+        from unittest.mock import patch
+
+        from core import auth, token_usage
+
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(auth, "DB_PATH", Path(temp) / "users.db"):
+                token_usage._init_table()
+                token_usage.record_token_usage(
+                    user_id=7, session_id="s1", role="orchestrator",
+                    provider="p", model_name="m",
+                    input_tokens=120, output_tokens=30,
+                )
+                data = token_usage.session_usage(7, "s1")
+                self.assertEqual(data["input_tokens"], 120)
+                self.assertEqual(data["output_tokens"], 30)
+                self.assertEqual(data["total_tokens"], 150)
+                self.assertEqual(data["calls"], 1)
+                # 其他用户看不到这条记录（按 user_id 隔离）
+                self.assertEqual(token_usage.session_usage(8, "s1")["total_tokens"], 0)

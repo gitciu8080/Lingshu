@@ -536,6 +536,16 @@ def reset_expert_context(agent: Agent) -> bool:
         return False
 
 
+# 专家撞 max_iters 后的续跑阶段预算。
+# 原实现只给一轮 3 轮的"收口轮"（禁工具、只写报告）——这对分析类专家够用，
+# 但对"活干到一半"的逆向/攻击专家等于强行中断：8734a1cf（pwdFree 堆题）
+# 里 reverse 连续派了 3 次，每次都在写 exploit 中途被截断，指挥官只能重派，
+# 上下文重建的成本远高于多给几轮。两段式：先给一轮**继续干活**的预算
+# （有工具），撞线后再给一轮**收口**预算（禁工具）。
+_EXPERT_CONTINUE_ITERS = 12
+_EXPERT_WRAPUP_ITERS = 4
+
+
 async def run_expert_reply_with_continuation(
     agent: Agent,
     inputs: Msg | list[Msg] | None = None,
@@ -543,7 +553,7 @@ async def run_expert_reply_with_continuation(
     on_event: Callable[..., None] | None = None,
     label: str = "",
 ) -> str:
-    """带补轮续跑的专家回复：空回复/超迭代不直接失败，先给一轮新预算。
+    """带补轮续跑的专家回复：空回复/超迭代不直接失败，先给新预算。
 
     背景（c5ca9b2b 复盘）：Reserve 两次 max_iters 空手而归、一次空回复被
     当作伪证据。每次 ``run_interruptible_agent_reply`` 都是一次独立 reply，
@@ -551,12 +561,14 @@ async def run_expert_reply_with_continuation(
     能基于已完成的分析产出报告。
 
     行为：
-    - AgentMaxIterationsError：补一轮（禁止再调用工具，立即输出最终中文
-      报告）；再次超迭代才向上抛出，调用方现有 except 语义保持不变；
+    - AgentMaxIterationsError：**两段式**补轮——
+      ① 继续轮（``_EXPERT_CONTINUE_ITERS`` 轮，允许用工具）：提示"接着上次
+         进度做完，不要从头重来"，适合活干到一半的逆向/攻击专家；
+      ② 收口轮（``_EXPERT_WRAPUP_ITERS`` 轮，禁止工具）：只输出最终报告。
+      继续轮能收口就直接返回；两段都撞线才向上抛，调用方 except 语义不变。
     - 空文本：先从 ``agent.state.context`` 兜底提取截断前的报告残段；
-      取不到再补一轮；仍为空返回空串（调用方不得把占位串当证据入库）；
+      取不到再补一轮收口；仍为空返回空串（调用方不得把占位串当证据入库）；
     - CancelledError/其他异常直接透传，不吞 steering 与停止请求。
-    - 补轮上限各 1 次，防止循环烧预算。
 
     Returns:
         专家最终文本（已 strip）。上下文兜底提取的文本以固定说明开头标注来源。
@@ -566,42 +578,69 @@ async def run_expert_reply_with_continuation(
     def _msg(text: str) -> Msg:
         return Msg(name="system", role="user", content=[{"type": "text", "text": text}])
 
+    def _budget(limit: int) -> tuple[int | None, bool]:
+        """临时设定迭代预算，返回 (原值, 是否已改)。"""
+        original = getattr(getattr(agent, "react_config", None), "max_iters", None)
+        changed = False
+        if isinstance(original, int) and original != limit:
+            try:
+                agent.react_config.max_iters = limit
+                changed = True
+            except Exception:  # noqa: BLE001 - 只读型/特殊 Agent 不强制收紧
+                changed = False
+        return original, changed
+
+    def _restore(original: int | None, changed: bool) -> None:
+        if changed and original is not None:
+            try:
+                agent.react_config.max_iters = original
+            except Exception:  # noqa: BLE001
+                pass
+
     # ── 第一轮 ──
     try:
         result = await run_interruptible_agent_reply(agent, inputs, prefix, on_event)
     except AgentMaxIterationsError as exc:
-        # 补轮：新 reply = 新迭代预算，专家只需收口输出报告。补轮目的只是
-        # 收口，不是重新展开分析——临时把迭代预算收紧为 3，防止收口轮
-        # 又烧满一轮完整 ReAct；同 Agent 无并发 reply（busy 互斥/串行路径），
-        # 改回前不会有人读到该值。
-        original_max_iters = getattr(
-            getattr(agent, "react_config", None), "max_iters", None,
-        )
-        capped = False
-        if isinstance(original_max_iters, int) and original_max_iters > 3:
-            try:
-                agent.react_config.max_iters = 3
-                capped = True
-            except Exception:  # noqa: BLE001 - 只读型/特殊 Agent 不强制收紧
-                capped = False
+        # ① 继续轮：允许用工具，接着做没做完的活
+        original, changed = _budget(_EXPERT_CONTINUE_ITERS)
         try:
             try:
                 result = await run_interruptible_agent_reply(
                     agent,
                     _msg(
-                        f"[系统] 你已达到最大推理迭代次数（{exc}）。禁止再调用任何工具，"
-                        "立即基于已完成的工具输出和分析，输出最终中文报告正文。"
+                        f"[系统] 你已达到本轮最大推理迭代次数（{exc}）。"
+                        "这不是收尾——接着上次的进度继续把任务做完：不要从头重来，"
+                        "不要重复已经验证过的步骤，直接用工具推进剩余工作，"
+                        "完成后再输出最终中文报告。"
                     ),
                     prefix,
                     on_event,
                 )
             except AgentMaxIterationsError:
-                raise exc from None
+                # ② 收口轮：禁工具，只写报告
+                original2, changed2 = _budget(_EXPERT_WRAPUP_ITERS)
+                try:
+                    try:
+                        result = await run_interruptible_agent_reply(
+                            agent,
+                            _msg(
+                                f"[系统] 你再次达到迭代上限（{exc}）。禁止再调用任何工具，"
+                                "立即基于已完成的工具输出和分析，输出最终中文报告正文；"
+                                "未完成的部分明确写「未完成」并说明卡在哪里。"
+                            ),
+                            prefix,
+                            on_event,
+                        )
+                    except AgentMaxIterationsError:
+                        raise exc from None
+                    except asyncio.CancelledError:
+                        raise
+                finally:
+                    _restore(original2, changed2)
             except asyncio.CancelledError:
                 raise
         finally:
-            if capped:
-                agent.react_config.max_iters = original_max_iters
+            _restore(original, changed)
     text = ""
     getter = getattr(result, "get_text_content", None)
     if callable(getter):
@@ -657,6 +696,66 @@ async def run_expert_reply_with_continuation(
         except Exception:  # noqa: BLE001
             text = ""
     return text
+
+
+# ── 等待类工具的迭代豁免 ──
+# AgentScope 的 ReAct 循环每完成一轮 reasoning-acting 就把 state.cur_iter +1，
+# 而 check_experts(wait=true) 这类"阻塞等专家干活"的调用也算一轮。专家越能干
+# （逆向/取证跑十几分钟），指挥官光等就被扣光预算——8734a1cf 会话 7 次
+# check_experts 吃掉了 15 轮里的近一半，最后 max_iters 掐死。
+# 这里给等待类工具一个显式豁免：工具执行期间把本轮迭代退回一格。
+_WAIT_EXEMPT_ATTR = "_lingshu_wait_exempt"
+# 单次 reply 最多豁免这么多轮。没有上限的话，模型只要每轮都调 check_experts
+# 就能让 cur_iter 永远涨不上去（N → N-1 → N 循环），变成无限循环。
+_WAIT_EXEMPT_LIMIT = 30
+# AgentState 是 pydantic BaseModel（不允许挂任意属性），豁免计数放模块级
+# 字典：key 为 (session_id, reply_id)，reply 切换后自然按新 key 重新计数。
+_WAIT_EXEMPT_USED: dict[tuple[str, str], int] = {}
+
+
+def _wait_exempt_key(state: Any) -> tuple[str, str]:
+    session_id = str(getattr(state, "session_id", "") or "default")
+    reply_id = str(
+        getattr(getattr(state, "reply_context", None), "reply_id", "") or "default",
+    )
+    return session_id, reply_id
+
+
+def wait_exempt_used(state: Any) -> int:
+    """本 reply 已豁免的轮数（测试与审计用）。"""
+    return _WAIT_EXEMPT_USED.get(_wait_exempt_key(state), 0)
+
+
+def exempt_wait_iteration(state: Any) -> None:
+    """把本轮 ReAct 迭代退回一格（等待类工具专用，有总量上限）。
+
+    工具被调用时本轮 iteration 已计入 cur_iter；等待类工具的真正产出来自
+    专家而非指挥官推理，因此退回这一格等价于"这次等待不消耗预算"。
+
+    同一 reply 内最多豁免 _WAIT_EXEMPT_LIMIT 轮，防止"每轮都调等待工具"
+    把计数器卡死形成无限循环。
+    """
+    try:
+        key = _wait_exempt_key(state)
+        used = _WAIT_EXEMPT_USED.get(key, 0)
+        if used >= _WAIT_EXEMPT_LIMIT:
+            return
+        reply_ctx = getattr(state, "reply_context", None)
+        cur = getattr(reply_ctx, "cur_iter", None)
+        if isinstance(cur, int):
+            reply_ctx.cur_iter = max(0, cur - 1)
+        else:
+            cur = getattr(state, "cur_iter", None)
+            if not isinstance(cur, int):
+                return
+            state.cur_iter = max(0, int(cur) - 1)
+        _WAIT_EXEMPT_USED[key] = used + 1
+        # 防字典无界增长：保留最近 200 个 reply 的计数足够诊断
+        if len(_WAIT_EXEMPT_USED) > 200:
+            for stale in list(_WAIT_EXEMPT_USED)[:100]:
+                _WAIT_EXEMPT_USED.pop(stale, None)
+    except Exception:  # noqa: BLE001 — 豁免失败不影响工具本身
+        pass
 
 
 # 工具输出在线展示上限。完整输出仍在工作区产物里（shell 的

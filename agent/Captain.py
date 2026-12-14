@@ -26,6 +26,7 @@ from Tools.tooling import (
     AllowedFunctionTool,
     StrictJSONToolkit,
     create_scoped_shell_tool,
+    exempt_wait_iteration,
     run_expert_reply_with_continuation,
 )
 
@@ -116,10 +117,21 @@ def create_fast_captain_agent(
         """执行体：同步路径直接返回报告；后台路径把报告放入待收取队列。"""
         lazy = experts[key]
         expert = await lazy.get()
+        # 执行统计：快速模式此前只写审计事件、从不建 Attempt，导致控制台
+        # 「轮次」恒为 0。这里与标准模式 dispatch_* 对齐，每次派工记一条。
+        attempt = mission.begin_attempt(
+            key,
+            expert.name,
+            target,
+            {
+                "objective": str(objective)[:500],
+                "background": background,
+            },
+        )
         mission.record(
             "Orchestrator", "expert_dispatched", role=key,
             expert=expert.name, objective=str(objective)[:500],
-            background=background,
+            background=background, attempt_id=attempt.id,
         )
         store.save(mission)
 
@@ -150,6 +162,7 @@ def create_fast_captain_agent(
                     report = await _reply()
         except Exception as exc:  # noqa: BLE001 - 专家失败返回给指挥官决策
             mission.record("Orchestrator", "expert_failed", role=key, error=str(exc)[:300])
+            mission.finish_attempt(attempt, "failure", f"专家执行失败: {exc}"[:600])
             store.save(mission)
             return f"专家执行失败：{exc}。请调整目标重派或换角色。"
         report_text = str(report or "").strip()
@@ -181,6 +194,14 @@ def create_fast_captain_agent(
                 [registration["evidence_id"]], confidence=0.85,
             )
             store.save(mission)
+        # 执行统计收尾：有报告即成功（信息增益按有无 flag 候选分档）
+        mission.finish_attempt(
+            attempt,
+            "success" if report_text else "failure",
+            (report_text or "专家未返回报告")[:600],
+            evidence_ids=[registration["evidence_id"]],
+            information_gain="high" if flag_match else ("medium" if report_text else "none"),
+        )
         if background:
             mission.record(
                 "Orchestrator", "expert_completed", role=key,
@@ -277,19 +298,30 @@ def create_fast_captain_agent(
         except Exception as exc:  # noqa: BLE001 - 同步派遣的意外异常转为可读错误
             # （20261115 复盘：experts 表存在非 LazyAgent 条目时裸 AttributeError
             # 直接喷给指挥官，消耗迭代预算且无行动指引）
+            # 这里不碰 attempt：走到外层异常说明失败发生在 _run_expert 建
+            # Attempt 之前（如 lazy.get() 失败），没有可收尾的记录。
             mission.record("Orchestrator", "expert_failed", role=key, error=str(exc)[:300])
             store.save(mission)
             return (
                 f"专家执行失败：{exc}。请调整目标重派（可换角色），或自行用只读 shell 推进。"
             )
 
-    async def check_experts(wait: bool = False, timeout: int = 240) -> str:
+    async def check_experts(
+        wait: bool = False, timeout: int = 240, **kwargs: Any,
+    ) -> str:
         """收取后台专家的报告。
 
         Args:
             wait: True 时等待至少一份报告完成（有界超时）再返回。
             timeout: 等待上限秒数（10~600）。
         """
+        # 等待豁免：本工具真正的产出是"专家干完活"，不是指挥官推理。等待
+        # 期间把本轮 iteration 退回一格，避免专家越能干、指挥官预算掉得越快。
+        # 注入参数经 **kwargs 接收——FunctionTool 从签名生成 pydantic schema，
+        # 下划线开头的具名参数会被拒绝。
+        _agent_state = kwargs.get("_agent_state")
+        if wait:
+            exempt_wait_iteration(_agent_state)
         if wait and not bg_state["ready"]:
             running = [entry["task"] for entry in bg_state["running"].values()
                        if not entry["task"].done()]
@@ -478,6 +510,8 @@ def create_fast_captain_agent(
                 "立即模式返回全部已完成报告与运行中清单。"
             ),
             is_concurrency_safe=False,
+            # 等待类工具：注入 agent state 以便等待期间豁免迭代消耗
+            is_state_injected=True,
         ),
         AllowedFunctionTool(
             fast_complete_mission,

@@ -605,14 +605,20 @@ async def run_lingshu(
     if provider not in enabled and enabled:
         provider = sorted(enabled)[0]
         out(f"[lingshu] 供应商 {args.provider} 未启用，回退为 {provider}")
+    # model_name 是**具体模型名**（如 deepseek-flash）；旧字段 model 是思考档位
+    # （Low/Min/Max）。两者都可以为空：模型为空时用供应商默认。
+    model_name = str(getattr(args, "model_name", "") or "").strip()
     goal = build_goal(title, description, access_url, attachments, mode)
     session_id = await lingshu.start_session(
         target=target or access_url, goal=goal, provider=provider,
-        model=args.model, mode=mode,
+        model=model_name, mode=mode,
         fast_summary=bool(getattr(args, "fast_summary", False)
                           or getattr(args, "with_summary", False)),
     )
-    say(f"[lingshu] 会话 {session_id} 已启动（mode={mode}, provider={provider}, model={args.model}）")
+    say(
+        f"[lingshu] 会话 {session_id} 已启动（mode={mode}, provider={provider}, "
+        f"model={model_name or '供应商默认'}）",
+    )
     if on_event:
         on_event({"type": "session_started", "session_id": session_id})
 

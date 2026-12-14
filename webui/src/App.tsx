@@ -196,6 +196,10 @@ type Mission = Record<string, unknown> & {
   mission_mode?: string;
   containment_approved?: boolean;
   containment_actions?: unknown[];
+  token_usage?: {
+    session_id?: string; calls?: number;
+    input_tokens?: number; output_tokens?: number; total_tokens?: number;
+  };
   category_decision?: { primary?: string; secondary?: string[]; confidence?: number };
   declared_scope?: Record<string, unknown>;
   authorized_scope?: Record<string, unknown>;
@@ -1134,6 +1138,15 @@ function systemNoticeText(event: Event) {
   const text = eventText(event);
   return text.trim().startsWith("{") ? "任务状态已更新" : text;
 }
+/** Token 数紧凑显示：12,345 → 12.3K；1,234,567 → 1.23M；0 → 0。 */
+function formatTokenCount(value: number): string {
+  const n = Number(value || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}K`;
+  return `${(n / 1_000_000).toFixed(n < 10_000_000 ? 2 : 1)}M`;
+}
+
 function phaseLabel(phase?: string) {
   return (
     (
@@ -3348,17 +3361,23 @@ function ConsoleApp() {
   const modelDisplay = modelName === "默认模型"
     ? "默认模型"
     : `${modelName} · ${intensityLabel}`;
-  // 执行统计：轮次=专家派遣次数；步数=计划完成数/总数（无计划退回轮次）；
-  // 工具=本会话工具调用条数。数据都已在 detail / eventStore 里，无需额外请求。
+  // 执行统计：轮次=专家派遣次数（standard 走 dispatch attempt，fast 走
+  // Captain 的 begin_attempt）；步数=计划完成数/总数（fast 无计划，退回轮次）；
+  // 工具=本会话工具调用条数；Token=本会话累计消耗（后端 session_usage 聚合）。
   const attemptCount = Array.isArray(detail.attempts) ? detail.attempts.length : 0;
   const planTotal = Array.isArray(detail.plan_items) ? detail.plan_items.length : 0;
   const planDone = planTotal
     ? detail.plan_items!.filter((item) => item.status === "completed").length
     : 0;
+  const tokenUsage = (detail.token_usage || {}) as {
+    total_tokens?: number; input_tokens?: number; output_tokens?: number;
+    calls?: number;
+  };
   const execStats = {
     rounds: attemptCount,
     steps: planTotal ? `${planDone}/${planTotal}` : String(attemptCount),
     toolCalls: toolEvents.length,
+    tokens: Number(tokenUsage.total_tokens || 0),
   };
   const isLive = current?.is_live === true;
   // 当前查看会话的运行模式（创建时固化；顶栏仅展示，不再作为全局切换开关）
@@ -4218,11 +4237,18 @@ function ConsoleApp() {
               </div>
               <div className="mission-status-row mission-stats">
                 <span>轮次</span>
-                <b title="专家派遣轮次（每次 dispatch 计一轮）">{execStats.rounds}</b>
+                <b title="专家派遣轮次（标准模式 dispatch 与快速模式 spawn_expert 都计入）">{execStats.rounds}</b>
                 <span>步数</span>
-                <b title="计划条目完成数 / 总数；无计划时显示派遣轮次">{execStats.steps}</b>
+                <b title="计划条目完成数 / 总数；无计划（快速模式）时显示派遣轮次">{execStats.steps}</b>
                 <span>工具</span>
                 <b title="本会话工具调用次数（含并行子命令批次）">{execStats.toolCalls}</b>
+                <span>Token</span>
+                <b
+                  className="mission-token"
+                  title={`本会话累计消耗：输入 ${tokenUsage.input_tokens ?? 0} / 输出 ${tokenUsage.output_tokens ?? 0}（${tokenUsage.calls ?? 0} 次模型调用）`}
+                >
+                  {formatTokenCount(execStats.tokens)}
+                </b>
               </div>
             </div>
           </section>

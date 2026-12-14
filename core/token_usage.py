@@ -121,6 +121,42 @@ def _group_rows(
     ]
 
 
+def session_usage(user_id: int, session_id: str) -> dict[str, Any]:
+    """单个会话的累计 Token 用量（控制台会话条用）。
+
+    只查一个 session_id，返回 calls / input_tokens / output_tokens /
+    total_tokens；无记录时返回全 0（前端显示 0 而不是「—」）。
+    """
+    empty = {
+        "session_id": str(session_id or ""),
+        "calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+    }
+    if not session_id:
+        return empty
+    conn: sqlite3.Connection = get_db()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS calls, "
+            "COALESCE(SUM(input_tokens), 0) AS input_tokens, "
+            "COALESCE(SUM(output_tokens), 0) AS output_tokens "
+            "FROM model_token_usage WHERE user_id = ? AND session_id = ?",
+            (int(user_id), str(session_id)[:64]),
+        ).fetchone()
+        if row is None:
+            return empty
+        input_tokens = int(row["input_tokens"] or 0)
+        output_tokens = int(row["output_tokens"] or 0)
+        return {
+            "session_id": str(session_id),
+            "calls": int(row["calls"] or 0),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        }
+    finally:
+        conn.close()
+
+
 def user_usage_summary(user_id: int, days: int = 30) -> dict[str, Any]:
     """单个用户的用量汇总：总计 + 按配置/模型/会话分解。"""
     where, base_params = _days_clause(days)

@@ -1257,6 +1257,8 @@ html{font-size:16px}body,button,input,textarea,select{font-family:Inter,-apple-s
 .mission-strip .mission-stats{border-top:1px dashed var(--line2);padding-top:4px;gap:5px}
 .mission-strip .mission-stats>b{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums;color:var(--text);margin-right:7px;flex:0 0 auto}
 .mission-strip .mission-stats>b:last-child{margin-right:0}
+/* Token 列：数值用强调色，与轮次/步数/工具的工具色区分 */
+.mission-strip .mission-stats>b.mission-token{color:var(--accent)}
 @media(max-width:700px){
   /* 移动端只保留目标/任务两格（原先审批与模型也在第 3 格之后被隐藏） */
   .mission-strip{grid-template-columns:1fr 1fr}
