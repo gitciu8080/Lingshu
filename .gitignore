@@ -67,3 +67,5 @@ data/ctf2_workbench_active.json
 
 # AgWars 凭据与身份文件（含 api_secret，绝不入库）
 data/agwars/
+data/c2_config.json
+docker/ida-debs/*.deb

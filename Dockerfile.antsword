@@ -27,7 +27,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 
 # 与主镜像同样的单源策略（多源混配会在部分网络下 DNS 失败）
-ARG LINGSHU_APT_MIRROR=http://mirror.nju.edu.cn/kali
+# 默认阿里云（2026-12-15 实测比南大稳定）
+ARG LINGSHU_APT_MIRROR=https://mirrors.aliyun.com/kali
 RUN printf 'deb %s kali-rolling main contrib non-free non-free-firmware\n' \
         "$LINGSHU_APT_MIRROR" > /etc/apt/sources.list \
     && rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null \

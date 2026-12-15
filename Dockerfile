@@ -186,12 +186,36 @@ ENV LINGSHU_IDA_DIR=${IDA_MOUNT} \
 #   注意 venv 里的 mcp 是 1.29.0（requirements.txt 钉的），两者互不影响。
 COPY ida-mcp-src/ida_pro_mcp/ /usr/local/lib/python3.13/dist-packages/ida_pro_mcp/
 COPY ida-mcp-src/ida_pro_mcp-2.0.0.dist-info/ /usr/local/lib/python3.13/dist-packages/ida_pro_mcp-2.0.0.dist-info/
+# ── IDA Python 运行时（deb 预置 + dpkg -x 解包）──────────────
+# 实测（2026-12-15）：目标机网络对 kali 源极差——
+#   南大源 apt-get update 15.9s 且大 deb 静默停滞（3 分钟无输出）；
+#   阿里云源 3 分钟超时且找不到包；USTC 不可达。
+# 构建时 apt 装 4 个包会稳定卡死。
+#
+# 方案：deb 预下载到构建上下文 docker/ida-debs/，用 **dpkg -x 直接解包**
+# 到 /（不是 dpkg -i）。为什么不用 -i：
+#   python3.13 的 postinst 会执行 `/usr/bin/python3.13`——而此时它自己
+#   还没装好，鸡生蛋 → postinst 退出 127 → 包处于半装状态。
+#   dpkg -x 只解包不跑脚本，装完再 ensurepip 补 pip，效果等价且稳定。
+#
+# 依赖顺序（必须按此顺序解包，否则 python3.13 找不到 stdlib）：
+#   libpython3.13-minimal → libpython3.13-stdlib → libpython3.13
+#   → python3.13-minimal → python3.13 → python3.13-venv
+#
+# 下载：./scripts/fetch-ida-debs.sh（产物已 gitignore，构建前先跑）
+COPY docker/ida-debs/ /tmp/ida-debs/
 RUN mkdir -p ${IDA_MOUNT} /root/.local/bin \
-    && (apt-get update -qq \
-        && timeout 600 apt-get install -y --no-install-recommends \
-             libpython3.13 python3.13 python3-pip libsecret-1-0 \
-        || echo "  [warn] IDA Python 运行时安装失败，IDA 反编译将不可用") \
+    && (cd /tmp/ida-debs \
+        && for f in libpython3.13-minimal.deb libpython3.13-stdlib.deb \
+                    libpython3.13.deb python3.13-minimal.deb \
+                    python3.13.deb python3.13-venv.deb; do \
+             [ -f "$f" ] && dpkg -x "$f" / || echo "  [warn] 缺少 $f"; \
+           done \
+        && echo "  [ok] IDA Python 运行时已解包（dpkg -x）") \
+    && rm -rf /tmp/ida-debs \
     && (command -v python3.13 >/dev/null 2>&1 \
+        && (/usr/bin/python3.13 -m pip --version >/dev/null 2>&1 \
+            || /usr/bin/python3.13 -m ensurepip --upgrade >/dev/null 2>&1) \
         && /usr/bin/python3.13 -m pip install --break-system-packages -q \
              "mcp<2" "idapro>=0.0.9" "tomli-w>=1.0.0" \
              --index-url "$PIP_INDEX_URL" --timeout 120 --retries 10 \

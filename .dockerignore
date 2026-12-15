@@ -79,3 +79,7 @@ volumes
 Dockerfile
 Dockerfile.tools
 .dockerignore
+# IDA Python 运行时 deb 预置包（scripts/fetch-ida-debs.sh 下载）
+# 不提交到仓库：体积大（~8MB）且可复现；构建前先跑脚本。
+# 但 Dockerfile 用 COPY docker/ida-debs/ 需要它们在构建上下文里，
+# 因此这里**不排除**，只是提醒不要 git add。

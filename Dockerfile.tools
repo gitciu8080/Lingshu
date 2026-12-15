@@ -33,17 +33,22 @@ ENV PYTHONUNBUFFERED=1 \
 # （南大 / 东北大学 / 官方），其中 mirrors.neusoft.edu.cn 在多数网络下
 # DNS 解析失败 → apt 报 "Something wicked happened resolving" 并整体失败。
 # 这里覆盖为单一源 + 重试参数，保证构建可重复。
+#
+# 源选择（2026-12-15 实测）：
+#   - 阿里云 https://mirrors.aliyun.com/kali  —— 默认，稳定且快
+#   - 南大   http://mirror.nju.edu.cn/kali    —— 备选，大 deb 会静默停滞
 # LINGSHU_APT_MIRROR 可在构建时覆盖（如客户内网有自己的 Kali 源）。
-ARG LINGSHU_APT_MIRROR=http://mirror.nju.edu.cn/kali
+ARG LINGSHU_APT_MIRROR=https://mirrors.aliyun.com/kali
 RUN printf 'deb %s kali-rolling main contrib non-free non-free-firmware\n' \
         "$LINGSHU_APT_MIRROR" > /etc/apt/sources.list \
     && rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null \
     && printf '%s\n' \
-        '# 实测：南大镜像对大 deb（chromium 91MB / metasploit 1GB）会静默停滞，' \
-        '# apt 停在 do_select 且 partial 目录无进度，靠外层 timeout 兜底。' \
-        '# 这里把单次 http 超时压到 25s + 只重试 2 次，让停滞尽快暴露给 timeout。' \
-        'Acquire::Retries "2";' \
-        'Acquire::http::Timeout "25";' \
+        '# 实测：部分国内镜像对大 deb（chromium 91MB / metasploit 1GB）会静默' \
+        '# 停滞，apt 停在 do_select 且 partial 目录无进度，靠外层 timeout 兜底。' \
+        '# 这里把单次 http 超时压到 30s + 重试 3 次，让停滞尽快暴露给 timeout。' \
+        'Acquire::Retries "3";' \
+        'Acquire::http::Timeout "30";' \
+        'Acquire::https::Timeout "30";' \
         'Acquire::http::Pipeline-Depth "0";' \
         > /etc/apt/apt.conf.d/99lingshu-retries \
     && apt-get update

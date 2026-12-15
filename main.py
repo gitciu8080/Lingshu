@@ -765,8 +765,84 @@ def _make_summary_collector(
     return collector
 
 
+def _summarize_tool_result(content: str) -> str:
+    """把 tool_result 的 JSON 载荷压成一行摘要（工具名+返回码+长度+片段）。
+
+    输入形如：
+      {"agent": "...", "tool_name": "scoped_shell", "output": "<returncode>0..."}
+
+    输出形如：
+      [工具结果] scoped_shell rc=0 输出 1527 字符：PING 10.8.128.122 ...
+
+    为什么必须摘要化（2026-12-15 实测）：tool_result 的 content 是完整
+    工具输出（nmap 扫描、curl 响应、文件内容），单条 1.5~5KB。Summary
+    模型看到里面有 HTML/命令回显，会把它们原样粘贴到报告章节里——
+    实测会话 031e4822 的 PDF 出现「Welcome to Web_TR1」这种 HTTP
+    响应原文。完整输出由证据链承载（模型按 evidence_id 引用，不抄原文）。
+    """
+    try:
+        payload = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        # 非 JSON（旧数据）：直接截断
+        return f"[工具结果] {content[:300]}"
+    if not isinstance(payload, dict):
+        return f"[工具结果] {content[:300]}"
+    tool = str(payload.get("tool_name") or payload.get("tool") or "?")
+    output = str(payload.get("output") or "")
+    # 从 XML 风格的 output 里抠 returncode（scoped_shell 的统一包装）
+    rc_match = re.search(r"<returncode>(-?\d+)</returncode>", output)
+    rc = rc_match.group(1) if rc_match else "?"
+    # 去掉 XML 标签后的可读片段（前 300 字符）
+    plain = re.sub(r"<[^>]+>", " ", output)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    return (
+        f"[工具结果] {tool} rc={rc} 输出 {len(output)} 字符：{plain[:300]}"
+    )
+
+
+def _summarize_tool_call(content: str) -> str:
+    """tool_call_end → 一行「调用了什么工具」（不传完整参数）。
+
+    输入：{"tool_call_id": "...", "tool_name": "scoped_shell",
+           "full_args": "{\\"command\\": \\"nmap ...\\"}"}
+    输出：[工具调用] scoped_shell
+    """
+    try:
+        payload = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        return f"[工具调用] {content[:120]}"
+    if not isinstance(payload, dict):
+        return f"[工具调用] {content[:120]}"
+    tool = str(payload.get("tool_name") or payload.get("tool") or "?")
+    return f"[工具调用] {tool}"
+
+
+def _extract_text_block(content: str) -> str:
+    """text_end → 正文（剥掉 block_id 等 JSON 包装）。
+
+    输入：{"block_id": "text:Ethan:2", "full_text": "我先做端口探测。"}
+    输出：我先做端口探测。
+    """
+    try:
+        payload = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        return content[:5000]
+    if not isinstance(payload, dict):
+        return content[:5000]
+    text = str(payload.get("full_text") or payload.get("text") or "").strip()
+    return text[:5000] if text else ""
+
+
 def _build_summary_transcript(messages: list[dict], maximum_chars: int = 120_000) -> str:
-    """从收集的会话事件构建去重、按时间排序且有长度上限的总结输入。"""
+    """从收集的会话事件构建去重、按时间排序且有长度上限的总结输入。
+
+    对原始材料做确定性摘要化（不依赖提示词约束，见
+    ``_summary_mission_context`` 的说明）：
+      - ``tool_result`` → 工具名 + rc + 输出长度 + 300 字符片段；
+      - ``tool_call_end`` → 只留工具名（完整命令剥离）；
+      - ``text_end`` → 只留正文（剥掉 block_id 等 JSON 包装）；
+      - 纯控制事件（agent_reply_started/thinking_start/...）→ 跳过。
+    """
     lines: list[str] = []
     last_signature: tuple[str, str] | None = None
     for item in messages:
@@ -777,11 +853,25 @@ def _build_summary_transcript(messages: list[dict], maximum_chars: int = 120_000
         # 兜底：推理链记录（旧数据或异常混入）绝不出现在报告素材中。
         if event_type in ("thinking_end", "thinking_delta"):
             continue
+        # 工具结果摘要化：不传原文（原文含 HTML/命令回显，模型会照抄）
+        if event_type == "tool_result":
+            content = _summarize_tool_result(content)
+        # 工具调用参数：只留工具名（完整命令由 tool_result 摘要承载）
+        elif event_type == "tool_call_end":
+            content = _summarize_tool_call(content)
+        # 文本块：只留正文（去掉 block_id 等 JSON 包装）
+        elif event_type == "text_end":
+            content = _extract_text_block(content)
+        # 纯控制事件：对报告无信息量
+        elif event_type in ("agent_reply_started", "thinking_start", "text_start",
+                            "tool_call_start", "target_info"):
+            continue
         agent = str(item.get("agent_name") or "system")
         signature = (agent, content)
         if signature == last_signature:
             continue
         last_signature = signature
+        # 非工具结果：截断到 5000 字符（报告正文/专家结论通常够用）
         lines.append(f"#{len(lines) + 1} [{event_type}] [{agent}] {content[:5000]}")
 
     selected: list[str] = []
@@ -798,9 +888,92 @@ def _build_summary_transcript(messages: list[dict], maximum_chars: int = 120_000
 
 
 def _summary_mission_context(mission: MissionState) -> dict[str, Any]:
-    """返回报告专用完整状态；仅移除已在 transcript 中提供的原始事件流。"""
+    """返回报告专用状态；移除已在 transcript 中提供的原始事件流与原始材料。
+
+    ## 为什么必须做确定性裁剪（2026-12-15 实测，会话 031e4822 复盘）
+
+    PDF 报告第 21 页出现**第二个「四、测试结果」**，内容正是旧报告的
+    第四章（Recon 报告原文），还夹着 `Welcome to Web_TR1` 这种 HTTP
+    响应原文。逐项定位到四个来源：
+
+      1. ``mission.summary`` = 上一次生成的报告全文（43,927 字符）——
+         模型看到里面已有完整报告，就原样保留 + 追加新内容；
+      2. ``evidence_records[].summary`` = 专家报告全文（43KB）——
+         模型整段复制《侦察报告》《Hunt 报告》；
+      3. ``action_history`` = 工具调用明细（396KB）——含完整命令与
+         输出原文（`Welcome to Web_TR1` 就在这里）；
+      4. ``failed_paths`` = 失败尝试（96KB）——同样含命令与输出原文。
+
+    ## 为什么不用提示词约束
+
+    实测：只剔除 summary + 在 SUMMARY.md 里加「禁止粘贴原始材料」硬性
+    约束 → 报告仍有 **12 个一级章节**（重复依旧）。小模型（deepseek-flash）
+    对软约束遵守度低，而确定性裁剪是代码层面的，换任何模型都稳定。
+
+    ## 裁剪策略
+
+    - 报告正文（summary）：**完全剔除**——报告是输出不是输入；
+    - 证据正文：只留元数据 + 200 字符预览（正文由 transcript 的
+      ``text_end`` 承载，专家报告实测 3318~4000 字符 < 5000 截断阈值，
+      不丢信息）；
+    - 工具明细/失败尝试：只留可审计摘要（工具名/状态/失败类型），
+      命令与输出原文由 transcript 承载。
+    """
     data = mission.to_dict()
     data.pop("events", None)
+    # 1. 报告正文：输出不是输入
+    data.pop("summary", None)
+    # 2. 证据正文：只留可引用的元数据
+    evidence = data.get("evidence_records")
+    if isinstance(evidence, list):
+        data["evidence_records"] = [
+            {
+                "id": item.get("id"),
+                "source": item.get("source"),
+                "kind": item.get("kind"),
+                "category": item.get("category"),
+                "confidence": item.get("confidence"),
+                "fingerprint": item.get("fingerprint"),
+                "created_at": item.get("created_at"),
+                # 正文只留前 200 字符做定位提示，不提供全文
+                "summary_preview": str(item.get("summary") or "")[:200],
+            }
+            for item in evidence
+            if isinstance(item, dict)
+        ]
+    # 3. 工具调用明细：只留最近 20 条的可审计摘要
+    #    （单条原始记录 ~4KB：parameters 544 + command 505 + result_summary 1269）
+    history = data.get("action_history")
+    if isinstance(history, list) and history:
+        data["action_history_total"] = len(history)
+        data["action_history"] = [
+            {
+                "tool": item.get("tool") or item.get("action_type"),
+                "target": item.get("target"),
+                "status": item.get("status"),
+                "result_valid": item.get("result_valid"),
+                "decision": item.get("decision"),
+                "created_at": item.get("created_at"),
+            }
+            for item in history[-20:]
+            if isinstance(item, dict)
+        ]
+    # 4. 失败尝试：只留最近 10 条的摘要
+    failed = data.get("failed_paths")
+    if isinstance(failed, list) and failed:
+        data["failed_paths_total"] = len(failed)
+        data["failed_paths"] = [
+            {
+                "tool": item.get("tool"),
+                "failure_type": item.get("failure_type"),
+                "failure_reason": item.get("failure_reason"),
+                "resolution": item.get("resolution"),
+                "retry_count": item.get("retry_count"),
+                "created_at": item.get("created_at"),
+            }
+            for item in failed[-10:]
+            if isinstance(item, dict)
+        ]
     return data
 
 
