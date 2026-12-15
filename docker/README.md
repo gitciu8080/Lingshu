@@ -94,7 +94,7 @@ docker compose up -d
 | **只能单副本** | 启动时把非本进程的 active 会话改写为 interrupted；`_active_sessions`/`_resident` 全在内存；Milvus 单进程文件锁 |
 | **卷必须本地块设备** | SQLite WAL + Milvus `flock` 在 NFS/SMB/9p 上不可靠 |
 | **root 运行** | `nmap` SYN、`tcpdump`、`iptables` 需特权（compose 已声明 `NET_RAW`/`NET_ADMIN`） |
-| **AntSword 已关闭** | 镜像设 `LINGSHU_ANTSWORD_AUTOSTART=0`，跳过 60s xvfb+Electron 启动窗口 |
+| **AntSword 容器不可用（已知）** | AntSword 加载器是 Electron 4.0.3（Chrome 69，2018 年）。在新版内核（6.x）+ 新 glibc 下 Electron 主进程静默退出（`--no-sandbox`/`-ac`/显式 Xvfb 均无效，无 stderr）。**主应用已设 `LINGSHU_ANTSWORD_AUTOSTART=0`，Attack 会自动降级跳过这组工具**，其余功能不受影响。需要 WebShell 管理时：在宿主机（非容器）跑 AntSword，或升级到新版 AntSword 加载器后重建 `lingshu/antsword` 镜像 |
 
 ## 端口暴露
 
