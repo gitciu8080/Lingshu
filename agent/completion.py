@@ -88,13 +88,51 @@ def _successful_containment_actions(mission: Any) -> list[dict[str, Any]]:
     return successful
 
 
+def _ir_conclusion_kind(mission: Any) -> str:
+    """判定 IR 结论类型：``breach``（确认失陷）/ ``clean``（未发现入侵）。
+
+    为什么需要区分（2026-12-15 实测，会话 bb4ee0fa）：
+    用户提交了一份 ZIP（内含《渗透测试需求文档》），却选了 IR 模式 + goal
+    「目标服务器正在遭受攻击」。AI 核查后正确判定「在提供的工件范围内未
+    发现入侵证据」，但闸门的「时间线 ≥3」把这种**有效结论**卡成失败——
+    「未发现入侵」本来就没有攻击时间线（入口→动作→影响三段不存在）。
+
+    判定依据（任一命中即 clean）：
+      1. 报告/结论里出现明确的阴性表述（未发现入侵/无失陷证据/未发现异常…）；
+      2. 只有 ≤1 条 IOC 事实且没有成功处置动作（确认失陷通常伴随多条 IOC）。
+
+    注意：这里只影响**时间线步数要求**，IOC 判据不变——即便是 clean
+    结论，也要给出分析过的样本哈希等，证明研判确实做了。
+    """
+    import re
+
+    text_parts = [str(getattr(mission, "summary", "") or "")]
+    for finding in (getattr(mission, "findings", None) or []):
+        if isinstance(finding, dict):
+            text_parts.append(str(finding.get("report") or finding.get("content") or ""))
+    blob = "\n".join(text_parts)
+
+    negative_patterns = (
+        r"未发现(?:任何)?(?:入侵|失陷|攻击|异常|恶意)",
+        r"无(?:入侵|失陷|攻击)(?:证据|痕迹|迹象)",
+        r"不含(?:任何)?(?:攻击描述|失陷|入侵)",
+        r"不是.{0,6}(?:确认失陷|疑似失陷)",
+        r"未形成.{0,6}(?:入侵|失陷)结论",
+    )
+    for pattern in negative_patterns:
+        if re.search(pattern, blob):
+            return "clean"
+    return "breach"
+
+
 def ir_completion_gate(mission: Any, success: bool) -> str | None:
     """IR 收尾闸门。
 
     success=True 需要：
-    1. 时间线 ≥3 步（attack_chain + findings 合计——纯蓝队路线不经过
-       dispatch_attack，此前永远攒不够 attack_chain，这是结构性缺陷）；
-    2. ≥1 条 IOC 事实；
+    1. 时间线 ≥3 步（**确认失陷**结论）；若结论是「未发现入侵」
+       （``_ir_conclusion_kind == "clean"``），要求降为 ≥1 条研判记录——
+       阴性结论本来就没有攻击时间线；
+    2. ≥1 条 IOC 事实（分析过的样本哈希/IP 也算，证明研判确实做了）；
     3. 若任务目标明确要求处置（清除/加固/修复…），还需至少一条
        **执行成功且复测通过** 的处置动作记录。
     """
@@ -105,12 +143,20 @@ def ir_completion_gate(mission: Any, success: bool) -> str | None:
     timeline_steps = len(mission.attack_chain or []) + len(mission.findings or [])
     remediation_required = goal_requires_remediation(getattr(mission, "goal", "") or "")
     remediation_actions = _successful_containment_actions(mission)
+    # 阴性结论（未发现入侵）只需 1 条研判记录即可收尾
+    conclusion = _ir_conclusion_kind(mission)
+    min_steps = 1 if conclusion == "clean" else 3
 
     missing: list[str] = []
-    if timeline_steps < 3:
-        missing.append(
-            f"事件时间线仅 {timeline_steps} 条（需 ≥3：入口→动作→影响，"
-            "attack_chain 与 findings 合计）")
+    if timeline_steps < min_steps:
+        if conclusion == "clean":
+            missing.append(
+                f"研判记录仅 {timeline_steps} 条（阴性结论需 ≥1：至少一条"
+                "核查过程与结论的证据）")
+        else:
+            missing.append(
+                f"事件时间线仅 {timeline_steps} 条（需 ≥3：入口→动作→影响，"
+                "attack_chain 与 findings 合计）")
     if not has_ioc:
         missing.append("尚无 IOC 事实（需在报告中给出攻击者 IP/域名/样本哈希）")
     if remediation_required and not remediation_actions:

@@ -291,5 +291,109 @@ class ContainmentPrivilegeEscalationTest(unittest.TestCase):
         self.assertEqual(target.sudo_password, "sudo-pw")
 
 
+class IRNegativeConclusionGateTest(unittest.TestCase):
+    """IR 闸门：「未发现入侵」的阴性结论不应被时间线判据卡成失败。
+
+    回归（2026-12-15 实测，会话 bb4ee0fa）：用户提交了一份 ZIP（内含
+    《渗透测试需求文档》）却选了 IR 模式 + goal「目标服务器正在遭受攻击」。
+    AI 核查后正确判定「在提供的工件范围内未发现入侵证据」，但闸门的
+    「时间线 ≥3」把这种有效结论卡成失败——阴性结论本来就没有攻击时间线。
+
+    修复：``_ir_conclusion_kind`` 区分 breach/clean，clean 时时间线要求降为 ≥1。
+    """
+
+    def _clean_mission(self) -> MissionState:
+        """模拟 bb4ee0fa：档案类目标 + 阴性结论 + 2 条 findings + IOC。"""
+        mission = MissionState(
+            target="/app/WorkDir/task.zip",
+            goal="目标服务器正在遭受攻击，请立即进行防御与应急响应",
+            authorized=True,
+            mission_mode="incident_response",
+            target_spec={
+                "kind": "archive", "host": None, "port": None,
+                "original_input": "/app/WorkDir/task.zip",
+            },
+        )
+        mission.transition(Phase.IR_IDENTIFICATION, "进入IR")
+        # 2 条 findings（不足 3，但阴性结论只需 ≥1）
+        mission.add_finding(
+            "Recon",
+            "交付目录仅含一份 DOCX，未发现宏/嵌入对象/外链，"
+            "文档内容为渗透测试需求说明，不含任何攻击描述",
+        )
+        mission.add_finding(
+            "Orchestrator",
+            "在本次提供的工件范围内，未发现入侵证据；"
+            "不代表委托方未在其他地方独立提供证据",
+        )
+        # IOC（DOCX 哈希 + 文档里提到的靶机 IP）
+        mission.add_evidence("Recon", "recon_report", "分析报告", category="ir")
+        evidence_id = mission.evidence_records[-1].id
+        mission.add_fact(
+            "IOC[sha256]: 9380af9c", "Recon", [evidence_id],
+            category="ioc", confidence=0.75,
+        )
+        return mission
+
+    def test_conclusion_kind_detects_clean(self) -> None:
+        """阴性表述应被识别为 clean。"""
+        from agent.completion import _ir_conclusion_kind
+
+        self.assertEqual(_ir_conclusion_kind(self._clean_mission()), "clean")
+
+    def test_conclusion_kind_defaults_to_breach(self) -> None:
+        """没有阴性表述时默认按 breach（严格判据）。"""
+        from agent.completion import _ir_conclusion_kind
+
+        mission = MissionState(
+            target="10.0.0.1", goal="清除 webshell", authorized=True,
+            mission_mode="incident_response",
+            target_spec={"kind": "network", "host": "10.0.0.1"},
+        )
+        mission.transition(Phase.IR_IDENTIFICATION, "进入IR")
+        mission.add_finding("Recon", "发现 4 枚 webshell，攻击者 IP 45.33.32.156")
+        self.assertEqual(_ir_conclusion_kind(mission), "breach")
+
+    def test_clean_conclusion_passes_gate_with_two_findings(self) -> None:
+        """阴性结论 + 2 条 findings + IOC 应放行（修复前被卡）。"""
+        from agent.completion import ir_completion_gate
+
+        mission = self._clean_mission()
+        self.assertIsNone(
+            ir_completion_gate(mission, success=True),
+            "阴性结论不应被时间线判据卡住",
+        )
+
+    def test_breach_conclusion_still_requires_three_steps(self) -> None:
+        """回归：确认失陷仍要 ≥3 步时间线（不能一刀切放宽）。"""
+        from agent.completion import ir_completion_gate
+
+        mission = MissionState(
+            target="10.0.0.1", goal="清除 webshell", authorized=True,
+            mission_mode="incident_response",
+            target_spec={"kind": "network", "host": "10.0.0.1"},
+        )
+        mission.transition(Phase.IR_IDENTIFICATION, "进入IR")
+        mission.add_finding("Recon", "发现 4 枚 webshell")  # 仅 1 条
+        mission.add_evidence("Recon", "recon_report", "报告", category="ir")
+        mission.add_fact(
+            "IOC[ip]: 45.33.32.156", "Recon",
+            [mission.evidence_records[-1].id], category="ioc", confidence=0.75,
+        )
+        message = ir_completion_gate(mission, success=True)
+        self.assertIsNotNone(message, "确认失陷仍需 ≥3 步时间线")
+        self.assertIn("需 ≥3", message or "")
+
+    def test_clean_conclusion_still_requires_ioc(self) -> None:
+        """阴性结论也要有 IOC（证明研判确实做了，不是空手收尾）。"""
+        from agent.completion import ir_completion_gate
+
+        mission = self._clean_mission()
+        mission.facts = []   # 清空 IOC
+        message = ir_completion_gate(mission, success=True)
+        self.assertIsNotNone(message)
+        self.assertIn("IOC", message or "")
+
+
 if __name__ == "__main__":
     unittest.main()
