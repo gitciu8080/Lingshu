@@ -94,7 +94,7 @@ docker compose up -d
 | **只能单副本** | 启动时把非本进程的 active 会话改写为 interrupted；`_active_sessions`/`_resident` 全在内存；Milvus 单进程文件锁 |
 | **卷必须本地块设备** | SQLite WAL + Milvus `flock` 在 NFS/SMB/9p 上不可靠 |
 | **root 运行** | `nmap` SYN、`tcpdump`、`iptables` 需特权（compose 已声明 `NET_RAW`/`NET_ADMIN`） |
-| **AntSword 容器不可用（已知）** | AntSword 加载器是 Electron 4.0.3（Chrome 69，2018 年）。在新版内核（6.x）+ 新 glibc 下 Electron 主进程静默退出（`--no-sandbox`/`-ac`/显式 Xvfb 均无效，无 stderr）。**主应用已设 `LINGSHU_ANTSWORD_AUTOSTART=0`，Attack 会自动降级跳过这组工具**，其余功能不受影响。需要 WebShell 管理时：在宿主机（非容器）跑 AntSword，或升级到新版 AntSword 加载器后重建 `lingshu/antsword` 镜像 |
+| **AntSword 必须共享主容器网络** | AntSwordMCP 插件有 DNS Rebinding 防护（`_checkHostOrigin`），只接受 `Host: 127.0.0.1:30080` 等白名单值。`config.host` 默认 `127.0.0.1` 时只监听回环，跨容器访问不到；改 `0.0.0.0` 能监听但客户端 Host 头不匹配返回 403；改服务名则容器内 DNS 解析不到自己。因此 compose 用 `network_mode: "service:lingshu"` 共享网络命名空间，主应用访问 `http://127.0.0.1:30080/sse` 天然匹配白名单。**代价**：AntSword 不能单独 `up`（依赖 lingshu 先起），且与主应用共享端口空间（它只用 30080，不冲突） |
 
 ## 端口暴露
 

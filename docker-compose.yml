@@ -42,12 +42,13 @@ services:
     environment:
       # 容器内固定项（覆盖 .env 中的同名值，避免客户误配）
       PYTHONUNBUFFERED: "1"
-      # AntSword 是独立容器（见文件底部 antsword 服务）：
-      # 不自动拉起，只连它的 SSE 端点。用服务名 antsword 走 compose 内网，
-      # 比 host.docker.internal 更可靠（不依赖宿主网关）。
+      # AntSword 是独立容器（见文件底部 antsword 服务），通过共享网络
+      # 命名空间访问：127.0.0.1:30080 对两者都可见。
+      # ⚠ 必须是 127.0.0.1 而不是服务名 antsword——插件的 Host 白名单
+      #   只认 127.0.0.1/localhost/[::1]（见 antsword 服务注释）。
       # 若客户不用 AntSword，把该 URL 置空即可——Attack 会跳过这组工具。
       LINGSHU_ANTSWORD_AUTOSTART: "0"
-      LINGSHU_ANTSWORD_MCP_URL: ${LINGSHU_ANTSWORD_MCP_URL:-http://antsword:30080/sse}
+      LINGSHU_ANTSWORD_MCP_URL: ${LINGSHU_ANTSWORD_MCP_URL:-http://127.0.0.1:30080/sse}
       LINGSHU_QUARANTINE_DIR: /app/WorkDir/containment/quarantine
       LINGSHU_CONTAINMENT_BACKUP_DIR: /app/WorkDir/containment/backup
 
@@ -134,37 +135,49 @@ services:
         max-file: "5"
 
   # ════════════════════════════════════════════════════════════
-  # AntSword MCP（WebShell 管理）——独立容器，**默认不启动**
+  # AntSword MCP（WebShell 管理）——独立容器
   # ════════════════════════════════════════════════════════════
-  # ⚠ 已知限制（2026-12-15 实测）：AntSword 加载器是 Electron 4.0.3
-  #   （Chrome 69，2018 年）。在新版内核（6.x）+ 新 glibc 下 Electron
-  #   主进程静默退出——`--no-sandbox`、`-ac`、显式 Xvfb 全部无效，
-  #   且无任何 stderr 输出。这是架构性不兼容，非配置问题。
-  #
-  #   因此本服务放在 `antsword` profile 下，**默认不启动**：
-  #     docker compose up -d                     # 只起 lingshu
-  #     docker compose --profile antsword up -d  # 需要时手动启用
-  #
-  #   不启用时主应用 LINGSHU_ANTSWORD_AUTOSTART=0 且 MCP URL 不可达，
-  #   Attack 会自动降级跳过这组工具，其余功能不受影响。
-  #
   # 为什么独立容器：Electron 本体 114MB + 面板源码 97MB + GTK/ALSA/NSS
-  # 一整套图形库，塞进主镜像会白白增重 500MB+。
+  # 一整套图形库，塞进主镜像会白白增重 500MB+，且每次启动要等 xvfb。
+  #
+  # ⚠⚠ 网络模式必须是 `service:lingshu`（共享主容器网络命名空间）
+  #   原因（2026-12-15 实测，绕了很久）：
+  #   AntSwordMCP 插件有 DNS Rebinding 防护
+  #   （antData/plugins/AntSwordMCP/lib/server.js:_checkHostOrigin）：
+  #   只接受 Host 头为 `<config.host>:<port>` / `localhost:<port>` /
+  #   `[::1]:<port>` 的请求，其余一律 403。
+  #
+  #   而 config.host 默认 127.0.0.1（config.default.json 写死）：
+  #     - 保持 127.0.0.1 → 只监听回环，跨容器访问不到；
+  #     - 改 0.0.0.0     → 能监听，但客户端用 `antsword:30080` 访问时
+  #                        Host 头不匹配 → 403 forbidden；
+  #     - 改 `antsword`   → 容器内 DNS 解析不到自己（compose 的 DNS
+  #                        只做服务间解析），bind 失败。
+  #
+  #   唯一不需要改插件源码的方案：共享网络命名空间。这样主应用访问
+  #   `http://127.0.0.1:30080/sse` 时 Host 头就是 `127.0.0.1:30080`，
+  #   天然落在白名单内（插件把 config.host 当成 127.0.0.1 处理）。
+  #
+  #   代价：AntSword 与主应用共享 8080 端口空间（它只用 30080，不冲突），
+  #   且不能单独 `docker compose up antsword`（依赖 lingshu 先起）。
   antsword:
     image: ${ANTSWORD_IMAGE:-lingshu/antsword:2.5.0}
     container_name: lingshu-antsword
     restart: unless-stopped
-    profiles: ["antsword"]
+    # 共享主容器网络：127.0.0.1:30080 对两者都可见
+    network_mode: "service:lingshu"
     # Electron 多进程树需要 init 回收僵尸
     init: true
-    expose:
-      # 只暴露给 compose 内网，不映射到宿主端口——WebShell 面板绝不该
-      # 直接对公网开放。主应用通过 http://antsword:30080/sse 访问。
-      - "30080"
     environment:
       ANTSWORD_PORT: "30080"
+      # 插件靠这个定位 antData/plugins/AntSwordMCP（app.entry.js:704）
+      AS_WORKDIR: /app/antSword
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:30080/sse", "-o", "/dev/null"]
+      # ⚠ 不能用 `curl -fsS http://.../sse`：/sse 是 SSE 长连接
+      # （text/event-stream），curl 会一直等流结束 → 永远超时 →
+      # 容器卡在 health: starting。
+      # 改用 TCP 可达性探测（bash /dev/tcp 内建，无外部依赖）。
+      test: ["CMD", "bash", "-c", "timeout 3 bash -c '</dev/tcp/127.0.0.1/30080' 2>/dev/null"]
       interval: 20s
       timeout: 5s
       retries: 5

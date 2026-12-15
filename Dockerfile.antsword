@@ -69,18 +69,37 @@ RUN chmod +x /app/AntSword-Loader/AntSword \
          > /app/AntSword-Loader/resources/.antSword.json \
     && ls -l /app/AntSword-Loader/AntSword
 
+# ── MCP 插件自动加载（关键）────────────────────────────────
+# 实测坑（2026-12-15）：AntSwordMCP 插件靠 source/app.entry.js:704 的
+#   const mcpPlugPath = path.join(remote.process.env.AS_WORKDIR,
+#                                 'antData/plugins/AntSwordMCP');
+# 定位插件目录。**AS_WORKDIR 未设置时 path.join 抛 TypeError**（undefined
+# 不是字符串），被外层 try/catch 吞掉 → 插件静默不加载 → 30080 不监听。
+#
+# 本地 api.py 的 AntSwordService 启动时显式传了 AS_WORKDIR
+# （integrations/antsword_service.py:114），所以宿主机正常；容器直接
+# 跑 CMD 时没有这个变量，必须在这里补上。
+#
+# 表现：Electron 进程树全部正常（main/zygote/gpu/renderer 都在跑），
+# 但 30080 端口不监听、健康检查永远 unhealthy——极难从进程状态看出。
+ENV AS_WORKDIR=/app/antSword
+
 ENV ANTSWORD_PORT=30080
 
 EXPOSE 30080
 
-# 健康检查：探测 SSE 端口的 TCP 可达性（Electron 起来后才会监听）
+# 健康检查：TCP 可达性探测。
+# ⚠ 不能用 `curl -fsS http://127.0.0.1:30080/sse`：/sse 是 SSE 长连接
+#   （text/event-stream），curl 会一直等流结束 → 永远超时 → 容器卡在
+#   health: starting。用 bash /dev/tcp 内建探测（无外部依赖）。
 HEALTHCHECK --interval=20s --timeout=5s --start-period=90s --retries=5 \
-    CMD curl -fsS --max-time 3 "http://127.0.0.1:${ANTSWORD_PORT}/sse" -o /dev/null \
-        || exit 1
+    CMD timeout 3 bash -c '</dev/tcp/127.0.0.1/30080' 2>/dev/null || exit 1
 
 # tini 作为 PID 1：xvfb-run + Electron 是多进程树，需要 init 回收僵尸；
 # 同时保证 docker stop 能把信号传给整个进程组。
 ENTRYPOINT ["/usr/bin/tini", "--"]
 
 # 无 DISPLAY 时用 xvfb-run 托管（与 integrations/antsword_service.py:73-78 一致）
-CMD ["xvfb-run", "-a", "/app/AntSword-Loader/AntSword"]
+# -s "-screen 0 1280x800x24 -ac"：-ac 关闭 X 授权（容器内无 xauth cookie，
+# 默认的 -auth 会让 Electron 报 "Authorization required" 连不上）。
+CMD ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24 -ac", "/app/AntSword-Loader/AntSword", "--no-sandbox"]
