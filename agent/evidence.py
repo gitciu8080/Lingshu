@@ -6,8 +6,9 @@
 事件链，却无法按证据回溯"谁在什么时候得出了什么"。
 
 这里只做与模式无关的那部分：证据本体 + 确定性抽取 + 发现 + 检查点。
-角色专属语义（IR 判定行、IOC、攻击链）仍留在各自调度器里；但 PoC 验证块
-必须在这里统一抽取——快速模式的专家报告也要能进入验证闭环。
+角色专属语义（IR 判定行、攻击链）仍留在各自调度器里；但 PoC 验证块
+与 IR 的 IOC 抽取必须在这里统一——快速模式的专家报告也要能进入验证闭环，
+纯蓝队 IR 路线（不经过 dispatch_attack）也要能攒出 IOC 事实。
 """
 from __future__ import annotations
 
@@ -16,9 +17,71 @@ from typing import Any
 from agent.categorize import (
     extract_assets,
     extract_endpoints,
+    extract_iocs,
     extract_recon_signals,
     extract_verify_block,
 )
+
+
+def _register_ir_iocs(
+    mission: Any,
+    *,
+    source: str,
+    report: str,
+    evidence_id: str,
+    scope_registry: Any = None,
+) -> int:
+    """应急响应：从报告确定性提取 IOC 为独立事实，返回新增条数。
+
+    为什么放在这里（2026-12-15 修复）：IOC 抽取此前只写在
+    ``Orchestrator.dispatch_attack`` 里，而纯蓝队 IR 路线（Recon →
+    Hunt/Detect 取证 → 处置）**从不经过 dispatch_attack**，导致
+    ``ir_completion_gate`` 的「≥1 条 IOC 事实」判据永远无法满足，
+    任务只能以 failed 收尾。
+
+    实测案例：会话 44e1d887（WordPress 失陷处置，57 次 scoped_shell +
+    4 次 contain_apply）facts 里全是 Recon 的 DEX 题型信号，IOC 为 0，
+    闸门直接判失败。
+
+    攻击者 IP 只登记为**观测对象**（供处置引用），绝不并入授权出网集合
+    ——主动扫描攻击者基础设施仍被拦住。
+    """
+    if not report or not evidence_id:
+        return 0
+    iocs = extract_iocs(report, allow_private=True)
+    if not iocs:
+        return 0
+    added = 0
+    for ioc in iocs[:10]:
+        mission.add_fact(
+            f"IOC[{ioc['type']}]: {ioc['value']}",
+            source,
+            [evidence_id],
+            category="ioc",
+            confidence=0.75,
+        )
+        added += 1
+        if scope_registry is not None and ioc.get("type") == "ip":
+            note = scope_registry.register_observer(
+                ioc["value"],
+                role="attacker-infra",
+                evidence=f"IR IOC 抽取: {ioc['value']}",
+                source=source,
+            )
+            # 持久化元数据：registry 只活到进程结束，mission.observers
+            # 才能让重启后的处置引用与 UI 看到角色/证据/首末次时间。
+            mission.add_observer(
+                ioc["value"],
+                role="attacker-infra",
+                evidence=f"IR IOC 抽取: {ioc['value']}",
+                source=source,
+            )
+            if note.startswith("[登记]"):
+                mission.record(
+                    "Orchestrator", "attacker_infra_registered",
+                    ip=ioc["value"], role="attacker-infra",
+                )
+    return added
 
 
 def register_expert_report(
@@ -36,6 +99,7 @@ def register_expert_report(
     extract_endpoint_records: bool = False,
     default_host: str = "",
     checkpoint_reason: str = "",
+    scope_registry: Any = None,
     save: bool = True,
 ) -> dict[str, Any]:
     """登记一份专家报告，返回 ``{evidence_id, facts_added, assets_added}``。
@@ -48,6 +112,8 @@ def register_expert_report(
         extract_asset_records: 从报告中确定性抽取 host/port 入资产台账。
         finding_label: 非空时同时写入 findings 时间线。
         checkpoint_reason: 非空时写一次原子检查点（崩溃恢复用）。
+        scope_registry: 提供时把 IR 攻击者 IP 登记为观测对象。
+        save: 是否立即持久化（批量场景由调用方统一保存）。
     """
     text = str(report or "")
     if not text.strip():
@@ -68,7 +134,21 @@ def register_expert_report(
         )
 
     facts_before = len(mission.facts)
-    if extract_signal_facts:
+    is_ir = str(getattr(mission, "mission_mode", "") or "") == "incident_response"
+    # 应急响应：IOC 抽取统一在这里做（不依赖 dispatch_attack）。
+    # 纯蓝队 IR 路线从不经过攻击路径，此前永远攒不出 IOC 事实。
+    if is_ir:
+        _register_ir_iocs(
+            mission,
+            source=source,
+            report=text,
+            evidence_id=evidence.id,
+            scope_registry=scope_registry,
+        )
+    # 题型信号只用于 CTF/渗透的题型分类；IR 没有"题型"概念，
+    # 抽取只会往 facts 里塞 "Recon 工具输出确认文件类型信号：DEX"
+    # 这类噪音（实测会话 44e1d887 的 facts 全是这个）。
+    if extract_signal_facts and not is_ir:
         for signal in extract_recon_signals([text]):
             mission.add_fact(
                 signal.content,

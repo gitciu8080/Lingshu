@@ -573,14 +573,19 @@ def create_orchestrator_agent(
             confidence=float((mission.category_decision or {}).get("confidence") or 0.0),
         )
         fact_count = len(mission.facts)
-        for signal in extract_recon_signals([report]):
-            mission.add_fact(
-                signal.content,
-                selected_recon.name,
-                [evidence.id],
-                category=signal.category,
-                confidence=signal.confidence,
-            )
+        # 题型信号只用于 CTF/渗透的题型分类；IR 应急响应没有"题型"概念，
+        # 抽取只会往 facts 里塞 "Recon 工具输出确认文件类型信号：DEX"
+        # 这类噪音（实测会话 44e1d887 的 3 条 facts 全是这个），
+        # 反而挤占 IOC 事实的判据位。
+        if mission.mission_mode != "incident_response":
+            for signal in extract_recon_signals([report]):
+                mission.add_fact(
+                    signal.content,
+                    selected_recon.name,
+                    [evidence.id],
+                    category=signal.category,
+                    confidence=signal.confidence,
+                )
         # 资产台账：测绘/侦察发现确定性入表（(host, port) 去重），并按
         # auto_scope_expand 开关自动扩容授权范围（网段内 IP 本就可测）
         for asset in extract_assets([report]):
@@ -605,6 +610,17 @@ def create_orchestrator_agent(
             attempt_id=attempt.id,
             anchor_source="report_extract",
         )
+        # 应急响应：首轮侦察报告里常有攻击者 IP（如 netstat/ss 输出的
+        # 可疑外联、日志摘录），统一抽取为 IOC 事实。
+        if mission.mission_mode == "incident_response":
+            from agent.evidence import _register_ir_iocs
+            _register_ir_iocs(
+                mission,
+                source=selected_recon.name,
+                report=report,
+                evidence_id=evidence.id,
+                scope_registry=scope_registry,
+            )
         mission.finish_attempt(
             attempt,
             "success",
@@ -956,40 +972,20 @@ def create_orchestrator_agent(
                     verdict["content"], attack_agent.name, [evidence.id],
                     category="verdict", confidence=0.85,
                 )
-        # 应急响应：从报告确定性提取 IOC（外部 IP/域名/哈希）为独立事实
+        # 应急响应：IOC 抽取统一走 agent/evidence.py 的 _register_ir_iocs
+        # （纯蓝队 IR 路线不经过 dispatch_attack，此前永远攒不出 IOC 事实
+        # → ir_completion_gate 必然失败）。攻击路径也复用同一实现。
         if mission.mission_mode == "incident_response":
-            iocs = extract_iocs(report, allow_private=True)
-            for ioc in iocs[:10]:
-                mission.add_fact(
-                    f"IOC[{ioc['type']}]: {ioc['value']}",
-                    attack_agent.name, [evidence.id],
-                    category="ioc", confidence=0.75,
-                )
-                # 双轨范围：攻击者 IP 只登记为观测对象（供处置引用），
-                # 绝不并入授权出网集合——主动扫描攻击者基础设施仍被拦住。
-                if scope_registry is not None and ioc.get("type") == "ip":
-                    note = scope_registry.register_observer(
-                        ioc["value"],
-                        role="attacker-infra",
-                        evidence=f"IR IOC 抽取: {ioc['value']}",
-                        source=attack_agent.name,
-                    )
-                    # 持久化元数据：registry 只活到进程结束，mission.observers
-                    # 才能让重启后的处置引用与 UI 看到角色/证据/首末次时间。
-                    mission.add_observer(
-                        ioc["value"],
-                        role="attacker-infra",
-                        evidence=f"IR IOC 抽取: {ioc['value']}",
-                        source=attack_agent.name,
-                    )
-                    if note.startswith("[登记]"):
-                        mission.record(
-                            "Orchestrator", "attacker_infra_registered",
-                            ip=ioc["value"], role="attacker-infra",
-                        )
-            if iocs:
-                mission.record("Orchestrator", "iocs_extracted",
-                               count=len(iocs[:10]))
+            from agent.evidence import _register_ir_iocs
+            added = _register_ir_iocs(
+                mission,
+                source=attack_agent.name,
+                report=report,
+                evidence_id=evidence.id,
+                scope_registry=scope_registry,
+            )
+            if added:
+                mission.record("Orchestrator", "iocs_extracted", count=added)
         # 验证闭环：报告携带 ```verify``` PoC 块时登记待重放验证
         verify_block = extract_verify_block(report)
         if verify_block is not None and evidence.verification is None:
@@ -1229,14 +1225,16 @@ def create_orchestrator_agent(
             confidence=0.85,
         )
         fact_count = len(mission.facts)
-        for signal in extract_recon_signals([report]):
-            mission.add_fact(
-                signal.content,
-                reserve_agent.name,
-                [evidence.id],
-                category=signal.category,
-                confidence=signal.confidence,
-            )
+        # 同上：IR 任务不做题型信号抽取（无题型概念，只会产生噪音 facts）
+        if mission.mission_mode != "incident_response":
+            for signal in extract_recon_signals([report]):
+                mission.add_fact(
+                    signal.content,
+                    reserve_agent.name,
+                    [evidence.id],
+                    category=signal.category,
+                    confidence=signal.confidence,
+                )
         mission.add_finding("Reserve", report, evidence_id=evidence.id)
         mission.finish_attempt(
             attempt,
@@ -2351,6 +2349,18 @@ def create_orchestrator_agent(
             )
             if text:
                 mission.add_finding(key, text, evidence_id=evidence.id)
+                # 应急响应：hunt/detect 报告是 IOC 的主要来源（日志时间线、
+                # YARA 命中里常有攻击者 IP/域名/样本哈希）。此前只有
+                # dispatch_attack 抽 IOC，纯蓝队路线永远攒不出。
+                if mission.mission_mode == "incident_response":
+                    from agent.evidence import _register_ir_iocs
+                    _register_ir_iocs(
+                        mission,
+                        source=key,
+                        report=text,
+                        evidence_id=evidence.id,
+                        scope_registry=scope_registry,
+                    )
             mission.record(
                 "Orchestrator", "aux_expert_completed", role=key,
                 evidence_id=evidence.id,

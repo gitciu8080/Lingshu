@@ -689,16 +689,14 @@ _IOC_IP_EXCLUDE = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
 def extract_iocs(
     report: str, *, limit: int = 20, allow_private: bool = False,
 ) -> list[dict]:
-    """从报告中抽取 IOC。
+    """从专家报告文本提取 IOC（域名/IP/哈希），确定性正则不调 LLM。
+
+    返回 ``[{type, value}]``，去重、排除本机地址，最多 limit 条。
+    SHA256 优先于 SHA1/MD5（长哈希是短哈希的超集，独立命中时才报短哈希）。
 
     ``allow_private``：应急响应的攻击者常来自内网（横向移动），默认排除私网
     会让 IR 任务永远凑不出 IOC 事实；IR 调用方传 True，并在登记 observer 时
     标注 attacker-infra（只登记、不授予出网）。
-    """
-    """从专家报告文本提取 IOC（域名/IP/哈希），确定性正则不调 LLM。
-
-    返回 [{type, value}]，去重、排除本机/内网地址，最多 limit 条。
-    SHA256 优先于 SHA1/MD5（长哈希是短哈希的超集，独立命中时才报短哈希）。
     """
     if not isinstance(report, str) or not report:
         return []

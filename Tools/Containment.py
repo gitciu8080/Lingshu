@@ -107,6 +107,15 @@ class RemoteTarget:
     password: str = ""
     port: int = 22
     key_path: str = ""
+    # 提权执行：非 root 账号（如 togje）处置 www-data 属主的 webshell 时，
+    # mkdir /var/quarantine、chmod、mv 都会 EACCES。开启后用
+    # `sudo -n`（免密）或 `sudo -S`（从 stdin 读密码）包一层。
+    #
+    # 实测案例：会话 44e1d887 用 togje 登录，4 个 webshell 全部
+    # "Operation not permitted"，处置通道形同虚设。
+    become_root: bool = False
+    # sudo 密码（与 SSH 密码不同时单独给）；空串表示复用 SSH 密码。
+    sudo_password: str = ""
 
     def wrap(self, command: str) -> str:
         """把目录内命令包成一条 SSH 调用。
@@ -129,14 +138,44 @@ class RemoteTarget:
             f"-o ConnectTimeout=10 -o LogLevel=ERROR -p {port}"
         )
         destination = shlex.quote(f"{user}@{host}")
+        remote_command = self._wrap_sudo(command)
         if self.key_path:
             return (
                 f"ssh -i {shlex.quote(self.key_path)} {options} "
-                f"{destination} {shlex.quote(command)}"
+                f"{destination} {shlex.quote(remote_command)}"
             )
         if self.password:
-            return f"sshpass -e ssh {options} {destination} {shlex.quote(command)}"
-        return f"ssh -o BatchMode=yes {options} {destination} {shlex.quote(command)}"
+            return (
+                f"sshpass -e ssh {options} {destination} "
+                f"{shlex.quote(remote_command)}"
+            )
+        return (
+            f"ssh -o BatchMode=yes {options} {destination} "
+            f"{shlex.quote(remote_command)}"
+        )
+
+    def _wrap_sudo(self, command: str) -> str:
+        """按需给远程命令加 sudo 前缀。
+
+        - root 用户或未开启 become_root：原样返回；
+        - 有 sudo 密码：`printf '%s\\n' <pw> | sudo -S -p '' bash -c ...`
+          （`-S` 从 stdin 读密码，`-p ''` 关掉提示符噪音）；
+        - 无密码：`sudo -n`（免密 sudo，失败时 stderr 会明确说
+          "a password is required"，比静默 EACCES 好排查）。
+        """
+        if not self.become_root:
+            return command
+        if str(self.user or "").strip() == "root":
+            return command
+        password = self.sudo_password or self.password
+        quoted = shlex.quote(command)
+        if password:
+            # 密码经 stdin 传入，不出现在远程命令行（ps 看不到）
+            return (
+                f"printf '%s\\n' {shlex.quote(password)} | "
+                f"sudo -S -p '' bash -c {quoted}"
+            )
+        return f"sudo -n bash -c {quoted}"
 
     def env(self) -> dict[str, str]:
         return {"SSHPASS": self.password} if self.password else {}
@@ -630,4 +669,10 @@ def remote_from_mission(mission: Any) -> RemoteTarget | None:
         password=str(auth.get("password") or ""),
         port=int(auth.get("port") or 22),
         key_path=str(auth.get("key_path") or ""),
+        # 提权：非 root 账号处置 www-data 属主文件必需。
+        # 默认开启——IR 任务的目标就是清除 webshell，没提权等于没处置能力。
+        # 客户可用 target_auth.become_root=false 显式关闭（如已配置免密 sudo
+        # 但不想走 sudo 包装，或账号本身是 root）。
+        become_root=bool(auth.get("become_root", True)),
+        sudo_password=str(auth.get("sudo_password") or ""),
     )
