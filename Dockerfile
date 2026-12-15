@@ -103,17 +103,16 @@ RUN pip uninstall -y opencv-python \
          --index-url "$PIP_INDEX_URL" --timeout 120 --retries 10 \
     && python -c "import cv2; print('  [ok] cv2 headless', cv2.__version__)"
 
-# ── 项目代码 ────────────────────────────────────────────────
-# .dockerignore 已排除 WorkDir/data/.TaskMemory/.git/tests/lunwen/docs
-# 以及 AntSword 的 200MB+ Electron 目录。
-COPY . .
-# 前端构建产物覆盖源码目录（源码里可能残留旧 dist）
-COPY --from=webui /build/dist /app/webui/dist
-
 # ── Mermaid 渲染器依赖（PDF 流程图）──────────────────────────
 # Tools/WeasyReport.py:424-443 调 node 跑
 #   Skills/beautiful-mermaid/scripts/render.js
 # 依赖 beautiful-mermaid + sharp（原生模块）。
+#
+# ⚠ 必须放在 `COPY . .` **之前**（2026-12-15 优化）：
+# 之前这段在 COPY . . 之后，导致**任何代码改动都会让 npm ci 缓存失效**，
+# 每次重建都白跑 5~15 分钟的 npm 安装（实测构建从 ~4 分钟涨到 ~20 分钟）。
+# 移到前面后只依赖 package.json / package-lock.json——这两个文件很少变，
+# 缓存稳定命中；代码改动不再触发重装。
 #
 # 实测坑：npm 11+ 默认阻止 install scripts（`npm warn install-scripts ...
 # blocked because they are not covered by allowScripts`），sharp 的原生
@@ -123,13 +122,23 @@ COPY --from=webui /build/dist /app/webui/dist
 # 验证方式：beautiful-mermaid 是纯 ESM（package.json 的 exports 只有
 # `import` 条件），`require()` 会抛 ERR_PACKAGE_PATH_NOT_EXPORTED。
 # 必须用 `node --input-type=module` + 动态 import 验证。
-RUN cd /app/Skills/beautiful-mermaid \
-    && (npm config set registry "$NPM_REGISTRY" 2>/dev/null || true) \
+WORKDIR /app/Skills/beautiful-mermaid
+COPY Skills/beautiful-mermaid/package.json Skills/beautiful-mermaid/package-lock.json ./
+RUN (npm config set registry "$NPM_REGISTRY" 2>/dev/null || true) \
     && timeout 900 npm ci --omit=dev --no-audit --no-fund --ignore-scripts=false \
     && node --input-type=module -e "import('beautiful-mermaid').then(m => console.log('  [ok] beautiful-mermaid 已加载，导出:', Object.keys(m).length, '项'))" \
     && node --input-type=module -e "import('sharp').then(() => console.log('  [ok] sharp 原生模块可用'))" \
     && echo "  [ok] beautiful-mermaid 依赖就绪" \
     || echo "  [warn] beautiful-mermaid 依赖安装失败，PDF 流程图将降级为源码块"
+WORKDIR /app
+
+# ── 项目代码 ────────────────────────────────────────────────
+# .dockerignore 已排除 WorkDir/data/.TaskMemory/.git/tests/lunwen/docs
+# 以及 AntSword 的 200MB+ Electron 目录。
+# 注意：node_modules 在 .dockerignore 里，因此这一步不会覆盖上面装好的依赖。
+COPY . .
+# 前端构建产物覆盖源码目录（源码里可能残留旧 dist）
+COPY --from=webui /build/dist /app/webui/dist
 
 # ── 运行期目录（compose 会挂卷覆盖，这里先建出结构与权限）──────
 RUN mkdir -p /app/data /app/.TaskMemory /app/WorkDir /app/.Reports \
