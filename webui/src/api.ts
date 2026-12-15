@@ -627,6 +627,8 @@ export const api = {
         status: string; information_gain?: string; result_summary?: string;
         started_at?: string; completed_at?: string }[];
       containment_approved: boolean;
+      // root 提权授权（IR）：非 root 登录账号处置 www-data 属主文件时必需
+      root_privilege_approved?: boolean;
       containment_actions: { kind: string; target: string; command: string;
         rollback?: string; reversible?: boolean; remote?: boolean;
         backup_path?: string; verify_command?: string;

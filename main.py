@@ -2048,6 +2048,7 @@ async def run_mission(
     auto_scope_expand: bool = False,
     c2_approved: bool = False,
     containment_approved: bool | None = None,
+    root_privilege_approved: bool = False,
     target_auth: dict[str, Any] | None = None,
     existing_runtime: MissionRuntime | None = None,
     keep_runtime: bool = False,
@@ -2297,6 +2298,10 @@ async def run_mission(
             containment_approved=_resolve_containment_approval(
                 containment_approved, mission_mode,
             ),
+            # root 提权授权：与处置授权分开（「允许动手」vs「允许以 root
+            # 动手」）。默认关闭，需操作员在创建任务时显式勾选。非 root
+            # 登录账号处置 www-data 属主文件时必需，否则 EACCES。
+            root_privilege_approved=bool(root_privilege_approved),
             target_spec={
                 "kind": target_spec.kind,
                 "host": target_spec.host,
@@ -2359,6 +2364,15 @@ async def run_mission(
             mission.record(
                 "operator", "containment_consent_declined_at_creation",
                 source="task_creation", mission_mode=mission_mode, run_mode=run_mode,
+            )
+        # root 提权授权：与处置授权分开审计（「允许动手」vs「允许以 root
+        # 动手」）。未勾选时不写事件——默认就是关闭，无需留痕。
+        if mission.root_privilege_approved:
+            mission.record(
+                "operator", "root_privilege_granted_at_creation",
+                source="task_creation", mission_mode=mission_mode, run_mode=run_mode,
+                target_user=str((target_auth or {}).get("user") or ""),
+                note="处置通道允许在目标主机用 sudo 提权执行",
             )
         available_commands = [
             {

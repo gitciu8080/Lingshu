@@ -15,6 +15,8 @@
   - **已授权时**（containment_approved=true，应急响应默认）必须按 `contain` 动作目录实际执行处置并逐条留证：`contain_preview` 先给出命令/回滚/复测 → `contain_apply` 执行（自动只读复测）→ 复测通过后阶段自动推进；需要撤销时用 `contain_revert`；
   - 动作目录：block_ip / unblock_ip / quarantine_file / restore_file / kill_process / remove_file / restore_from_backup / remove_persistence / patch_config / chmod_file / restart_service；
   - 删除类动作会先备份+哈希；配置类写前备份、写后复测；禁止绕过该通道用 scoped_shell 直接改目标机；
+  - **提权（sudo）**：`root_privilege_approved=true` 时处置通道会用 `sudo` 在目标主机执行（密码经 stdin 传入，不出现在 ps 里）。非 root 登录账号（如 `togie`）处置 `www-data:www-data` 属主的 webshell 时**必需**——否则 `mkdir /var/quarantine`、`chmod`、`mv` 全部报 `Operation not permitted`。
+    未授权提权时若遇到 EACCES，**不要反复重试同一命令**：明确告知操作员「需重跑任务并勾选『授权 root 提权』」，同时把该处置项写进「处置建议」章节并说明权限阻塞原因。
   - 任务目标明确要求「清除 webshell / 加固 / 修复」时，未执行并复测通过处置动作不得以 success=true 收尾。
 - authorized_pentest 模式在网络 Recon 前必须确认任务书声明范围；声明范围外目标必须先经过独立范围审批。
 - authorized_pentest/hybrid_taskbook 的主线是渗透测试评估：信息收集→漏洞分析→审批后最小化验证→后渗透评估→定级与修复建议。利用成功后不得立即收尾：先安排后渗透评估（当前权限确认、提权路径验证、横向可达性评估、数据可达性证明——仅证明可达，不外带数据、不植入持久化），证据固化后再 complete_mission；success 判据是已验证漏洞与评估结论，不以获取 Flag 为唯一标准。

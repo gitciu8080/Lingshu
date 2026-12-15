@@ -245,24 +245,39 @@ class ContainmentPrivilegeEscalationTest(unittest.TestCase):
         wrapped = target.wrap("whoami")
         self.assertIn("sudo -n", wrapped)
 
-    def test_remote_from_mission_enables_become_root_by_default(self) -> None:
-        """remote_from_mission 默认开启提权（IR 目标就是清除 webshell）。"""
+    def test_remote_from_mission_requires_explicit_root_approval(self) -> None:
+        """提权必须由创建任务时显式授权——默认关闭。"""
         mission = _ir_mission(target_auth={"user": "togie", "password": "12345"})
         target = remote_from_mission(mission)
         self.assertIsNotNone(target)
         assert target is not None
-        self.assertTrue(target.become_root)
+        self.assertFalse(
+            target.become_root,
+            "未勾选 root 提权授权时不应提权",
+        )
         self.assertEqual(target.user, "togie")
 
-    def test_remote_from_mission_can_disable_become_root(self) -> None:
-        """客户可显式 become_root=false 关闭提权。"""
-        mission = _ir_mission(target_auth={
-            "user": "togie", "password": "12345", "become_root": False,
-        })
+    def test_remote_from_mission_enables_become_root_when_approved(self) -> None:
+        """勾选 root 提权授权后，处置通道走 sudo 包装。"""
+        mission = _ir_mission(target_auth={"user": "togie", "password": "12345"})
+        mission.root_privilege_approved = True
         target = remote_from_mission(mission)
         self.assertIsNotNone(target)
         assert target is not None
-        self.assertFalse(target.become_root)
+        self.assertTrue(target.become_root)
+        self.assertIn("sudo", target.wrap("chmod 755 /var/www/html"))
+
+    def test_remote_from_mission_legacy_target_auth_fallback(self) -> None:
+        """旧任务 JSON 没有 mission 字段时，回退读 target_auth.become_root。"""
+        mission = _ir_mission(target_auth={
+            "user": "togie", "password": "12345", "become_root": True,
+        })
+        # 模拟旧任务：mission 字段不存在（dataclass 默认 False）
+        self.assertFalse(mission.root_privilege_approved)
+        target = remote_from_mission(mission)
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertTrue(target.become_root, "旧任务应回退读 target_auth.become_root")
 
     def test_remote_from_mission_reads_sudo_password(self) -> None:
         """独立的 sudo 密码字段应被读取。"""

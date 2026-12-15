@@ -967,6 +967,7 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
                            auto_scope_expand: bool = False,
                            c2_approved: bool = False,
                            containment_approved: bool | None = None,
+                           root_privilege_approved: bool = False,
                            target_auth: dict | None = None):
     """运行任务并处理清理逻辑。"""
     status_val = "failed"
@@ -1020,6 +1021,7 @@ async def _run_and_cleanup(session_id: str, ctx: SessionContext, target: str, go
             auto_scope_expand=auto_scope_expand,
             c2_approved=c2_approved,
             containment_approved=containment_approved,
+            root_privilege_approved=root_privilege_approved,
             target_auth=target_auth,
             existing_runtime=existing_runtime,
             keep_runtime=_RESIDENT_SESSIONS,
@@ -1688,6 +1690,14 @@ class MissionStartRequest(BaseModel):
         description="创建任务时授权处置（应急响应默认开启）：允许 Agent 在封闭动作目录内"
                     "执行清除/加固/封禁等动作。未显式传值时按任务模式推断"
                     "（incident_response=true，其余=false）。",
+    )
+    root_privilege_approved: bool = Field(
+        default=False,
+        description="创建任务时授权 root 提权（应急响应）：允许处置通道在目标主机上"
+                    "用 sudo 执行。非 root 登录账号（如 togje）处置 www-data 属主的"
+                    "webshell 时必需——否则 mkdir/chmod/mv 全部 EACCES。"
+                    "与 containment_approved 分开：后者是「允许动手」，本项是"
+                    "「允许以 root 动手」。默认关闭，需操作员显式勾选。",
     )
     mission_mode: str | None = Field(
         default=None,
@@ -3050,6 +3060,10 @@ async def session_start(req: MissionStartRequest, current_user: dict = Depends(g
                 "mission_mode": str(req.mission_mode or "").strip(),
                 "auto_scope_expand": bool(req.auto_scope_expand),
                 "c2_approved": bool(req.c2_approved),
+                # 处置/提权授权：续跑（resume / 追问）必须沿用创建时的值，
+                # 否则续跑会把授权丢掉（Agent 无法重新申请）。
+                "containment_approved": req.containment_approved,
+                "root_privilege_approved": bool(req.root_privilege_approved),
                 "fast_summary": bool(req.fast_summary),
                 "token_soft_budget": int(req.token_soft_budget or 0),
             }),
@@ -3096,6 +3110,7 @@ async def session_start(req: MissionStartRequest, current_user: dict = Depends(g
                      auto_scope_expand=bool(req.auto_scope_expand),
                      c2_approved=bool(req.c2_approved),
                      containment_approved=req.containment_approved,
+                     root_privilege_approved=bool(req.root_privilege_approved),
                      target_auth=(req.target_auth or None),
                      fast_summary=bool(req.fast_summary),
                          token_soft_budget=int(req.token_soft_budget or 0))
@@ -3448,6 +3463,9 @@ async def _start_continuation_run(
             run_mode=run_mode,
             mission_mode=str(target_info.get("mission_mode") or "").strip(),
             auto_scope_expand=bool(target_info.get("auto_scope_expand", False)),
+            # 处置/提权授权沿用创建时的值（续跑不可补授权）
+            containment_approved=target_info.get("containment_approved"),
+            root_privilege_approved=bool(target_info.get("root_privilege_approved", False)),
             fast_summary=bool(target_info.get("fast_summary", True)),
             token_soft_budget=int(target_info.get("token_soft_budget") or 0),
         ),
@@ -4256,6 +4274,9 @@ async def resume_session(
                          run_mode=str(target_info.get("run_mode") or "standard").strip().lower() or "standard",
                          mission_mode=str(target_info.get("mission_mode") or "").strip(),
                          auto_scope_expand=bool(target_info.get("auto_scope_expand", False)),
+                         # 处置/提权授权沿用创建时的值（续跑不可补授权）
+                         containment_approved=target_info.get("containment_approved"),
+                         root_privilege_approved=bool(target_info.get("root_privilege_approved", False)),
                          fast_summary=bool(target_info.get("fast_summary", True)),
                          token_soft_budget=int(target_info.get("token_soft_budget") or 0)),
     )
@@ -4461,6 +4482,8 @@ async def get_session_intel(session_id: str, current_user: dict = Depends(get_cu
         "attempts": mission.get("attempts") or [],
         # 处置通道：操作员授权状态与已执行的处置动作（蓝队）
         "containment_approved": bool(mission.get("containment_approved")),
+        # root 提权授权（IR）：非 root 登录账号处置 www-data 属主文件时必需
+        "root_privilege_approved": bool(mission.get("root_privilege_approved")),
         "containment_actions": mission.get("containment_actions") or [],
         # C2（红队）：操作员授权状态与动作历史；实时作业/会话走 /c2
         "c2_approved": bool(mission.get("c2_approved")),

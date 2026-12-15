@@ -404,6 +404,12 @@ class MissionState:
     # 远程处置凭据（IR）：创建任务时操作员可选填 {host,user,password,port,key_path}。
     # 只允许等于任务目标的主机（Tools/Containment.remote_from_mission 强制校验）。
     target_auth: dict[str, Any] = field(default_factory=dict)
+    # root 提权授权（IR）：创建任务时操作员显式勾选，表示允许处置通道在
+    # 目标主机上用 `sudo` 提权执行（非 root 账号处置 www-data 属主文件必需）。
+    # 与 containment_approved 分开：处置授权 = 允许动手，提权授权 = 允许
+    # 以 root 动手。两者都满足才走 sudo 包装，否则保持原账号权限。
+    # 只能由操作员在创建任务时置位，Agent 无写入工具。
+    root_privilege_approved: bool = False
 
     # C2 同意（M4）：C2 权限比单次利用更大（监听器、会话命令、载荷生成），
     # 因此在 exploitation_approved 之外再要一次操作员显式授权。同样只能由

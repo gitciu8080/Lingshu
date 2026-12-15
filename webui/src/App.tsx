@@ -1356,6 +1356,11 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
   // 处置授权：与 C2 同源，只在创建任务时确认。应急响应默认勾选（用户明确要求
   // "既然是应急响应就默认授权"），其余模式默认关闭；运行中不可补授权。
   const [containmentApproved, setContainmentApproved] = useState(true);
+  // root 提权授权：与处置授权分开——后者是「允许动手」，本项是「允许以
+  // root 动手」。非 root 登录账号（如 togje）处置 www-data 属主的
+  // webshell 时必需，否则 mkdir /var/quarantine、chmod、mv 全部 EACCES。
+  // 默认关闭：提权影响面比处置本身更大，必须操作员显式勾选。
+  const [rootPrivilegeApproved, setRootPrivilegeApproved] = useState(false);
   // 应急响应远程处置凭据（可选）：仅随任务 JSON 保存，用于含远程受控主机的 contain_apply
   const [sshUser, setSshUser] = useState("");
   const [sshPassword, setSshPassword] = useState("");
@@ -1425,6 +1430,9 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
         ...(c2Approved ? { c2_approved: true } : {}),
         // 必须显式传值：省略时后端会按 IR 默认授权推断，操作员取消勾选会被忽略
         containment_approved: showContainmentAuth ? containmentApproved : false,
+        // root 提权授权：只在处置授权开启时可勾选（没授权处置就谈不上提权）
+        root_privilege_approved: showContainmentAuth && containmentApproved
+          ? rootPrivilegeApproved : false,
         ...(remoteAuth ? { target_auth: remoteAuth } : {}),
         ...(provider === "qwen" || provider.startsWith("qwen::")
           ? { qwen_tool_call_mode: qwenToolMode } : {}),
@@ -1653,6 +1661,25 @@ function NewMission({ onCreated, openSignal = 0 }: { onCreated: (id: string) => 
                 </span>
               </label>
             )}
+            {showContainmentAuth && containmentApproved && (
+              <label className="fast-summary-toggle">
+                <input
+                  type="checkbox"
+                  checked={rootPrivilegeApproved}
+                  onChange={(e) => setRootPrivilegeApproved(e.target.checked)}
+                />
+                <span>
+                  <b>授权 root 提权（sudo）</b>
+                  <small>
+                    非 root 登录账号（如 togje）处置 www-data 属主的 webshell 时必需——
+                    否则 mkdir /var/quarantine、chmod、mv 全部报
+                    &quot;Operation not permitted&quot;。勾选后处置通道在目标主机上用
+                    sudo 执行（密码经 stdin 传入，不出现在 ps 里）。
+                    默认关闭：提权影响面比处置本身更大。
+                  </small>
+                </span>
+              </label>
+            )}
             </div>
             </fieldset>
             <div className="modal-actions">
@@ -1692,6 +1719,7 @@ function RerunMission({
     [autoScopeExpand, setAutoScopeExpand] = useState(false),
     [c2Approved, setC2Approved] = useState(false),
     [containmentApproved, setContainmentApproved] = useState(true),
+    [rootPrivilegeApproved, setRootPrivilegeApproved] = useState(false),
     [missionMode, setMissionMode] = useState("auto"),
     [withContext, setWithContext] = useState(true),
     [sshUser, setSshUser] = useState(""),
@@ -1736,6 +1764,8 @@ function RerunMission({
       rawMission.containment_approved === true
         || String(rawMission.mission_mode || "") === "incident_response",
     );
+    // root 提权授权跟随来源会话（默认关闭，只有显式授权过才勾选）
+    setRootPrivilegeApproved(rawMission.root_privilege_approved === true);
     // 默认沿用全局模式；来源会话自身是快速模式时跟随它
     setMode(
       targetInfoOf(source).run_mode === "fast"
@@ -1811,6 +1841,9 @@ function RerunMission({
         ...(c2Approved ? { c2_approved: true } : {}),
         // 必须显式传值：省略时后端会按 IR 默认授权推断，操作员取消勾选会被忽略
         containment_approved: showContainmentAuth ? containmentApproved : false,
+        // root 提权授权：只在处置授权开启时可勾选（没授权处置就谈不上提权）
+        root_privilege_approved: showContainmentAuth && containmentApproved
+          ? rootPrivilegeApproved : false,
         ...(remoteAuth ? { target_auth: remoteAuth } : {}),
         ...(provider === "qwen" || provider.startsWith("qwen::")
           ? { qwen_tool_call_mode: qwenToolMode } : {}),
@@ -2023,6 +2056,24 @@ function RerunMission({
                   <small>
                     应急响应默认开启。授权后 Agent 可在封闭动作目录内删除恶意文件、
                     打补丁、封禁 IP、重启服务；每条动作登记回滚并自动只读复测。
+                  </small>
+                </span>
+              </label>
+            )}
+            {showContainmentAuth && containmentApproved && (
+              <label className="fast-summary-toggle">
+                <input
+                  type="checkbox"
+                  checked={rootPrivilegeApproved}
+                  onChange={(event) => setRootPrivilegeApproved(event.target.checked)}
+                />
+                <span>
+                  <b>授权 root 提权（sudo）</b>
+                  <small>
+                    非 root 登录账号处置 www-data 属主的 webshell 时必需——
+                    否则 mkdir /var/quarantine、chmod、mv 全部报
+                    &quot;Operation not permitted&quot;。勾选后处置通道在目标主机上用
+                    sudo 执行（密码经 stdin 传入，不出现在 ps 里）。
                   </small>
                 </span>
               </label>

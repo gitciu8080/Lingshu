@@ -113,6 +113,9 @@ class RemoteTarget:
     #
     # 实测案例：会话 44e1d887 用 togje 登录，4 个 webshell 全部
     # "Operation not permitted"，处置通道形同虚设。
+    #
+    # ⚠ 该字段由 `remote_from_mission` 按 mission.root_privilege_approved
+    #   填充——提权是**创建任务时的显式授权**，不是运行时默认行为。
     become_root: bool = False
     # sudo 密码（与 SSH 密码不同时单独给）；空串表示复用 SSH 密码。
     sudo_password: str = ""
@@ -644,6 +647,11 @@ def remote_from_mission(mission: Any) -> RemoteTarget | None:
     """从任务快照构造远程目标（创建任务时填的 target_auth）；未配置返回 None。
 
     只接受等于任务目标的主机——防止把处置动作打到别的主机上。
+
+    提权（sudo）由 ``mission.root_privilege_approved`` 驱动：这是**创建
+    任务时操作员的显式授权**（与 containment_approved 分开——前者是
+    "允许动手"，后者是"允许以 root 动手"）。未授权时保持登录账号的
+    原始权限，处置动作会因 EACCES 失败并明确报错，而不是静默提权。
     """
     auth = getattr(mission, "target_auth", None) or {}
     if not isinstance(auth, dict) or not auth:
@@ -663,16 +671,18 @@ def remote_from_mission(mission: Any) -> RemoteTarget | None:
         raise ContainmentError(
             f"远程处置目标 {host} 与任务目标 {mission_target} 不一致，已拒绝",
         )
+    # 提权授权：mission 级（创建任务时勾选）优先；target_auth 里的同名字段
+    # 仅作兼容回退（旧任务 JSON 可能没有 mission 字段）。
+    become_root = bool(
+        getattr(mission, "root_privilege_approved", False)
+        or auth.get("become_root", False),
+    )
     return RemoteTarget(
         host=host,
         user=str(auth.get("user") or "root"),
         password=str(auth.get("password") or ""),
         port=int(auth.get("port") or 22),
         key_path=str(auth.get("key_path") or ""),
-        # 提权：非 root 账号处置 www-data 属主文件必需。
-        # 默认开启——IR 任务的目标就是清除 webshell，没提权等于没处置能力。
-        # 客户可用 target_auth.become_root=false 显式关闭（如已配置免密 sudo
-        # 但不想走 sudo 包装，或账号本身是 root）。
-        become_root=bool(auth.get("become_root", True)),
+        become_root=become_root,
         sudo_password=str(auth.get("sudo_password") or ""),
     )
