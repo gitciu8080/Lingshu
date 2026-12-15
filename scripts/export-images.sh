@@ -17,23 +17,49 @@ VERSION="${VERSION:-2.5.0}"
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 TOOLS_IMAGE="lingshu/tools:${VERSION}"
 APP_IMAGE="lingshu/app:${VERSION}"
+ANTSWORD_IMAGE="lingshu/antsword:${VERSION}"
 ARCHIVE="lingshu-${VERSION}-images.tar.gz"
+
+# 部分环境 docker 需要 sudo（用户不在 docker 组）。优先免密 sudo，
+# 不可用时回退到无 sudo（用户已在 docker 组）。也可显式 SUDO="" 覆盖。
+#
+# 注意：sudo 需要密码时本脚本无法交互输入——请先 `sudo -v` 缓存凭据，
+# 或把用户加入 docker 组（推荐）：
+#   sudo usermod -aG docker $USER && newgrp docker
+if [ -z "${SUDO+x}" ]; then
+  if docker info >/dev/null 2>&1; then SUDO=""
+  elif sudo -n docker info >/dev/null 2>&1; then SUDO="sudo -n"
+  else
+    echo "错误：docker 不可用。请把当前用户加入 docker 组：" >&2
+    echo "  sudo usermod -aG docker \$USER && newgrp docker" >&2
+    exit 1
+  fi
+fi
 
 log() { printf '\033[1;36m[导出]\033[0m %s\n' "$*"; }
 
 for image in "$TOOLS_IMAGE" "$APP_IMAGE"; do
-  if ! docker image inspect "$image" >/dev/null 2>&1; then
+  if ! $SUDO docker image inspect "$image" >/dev/null 2>&1; then
     echo "错误：镜像不存在 $image。请先运行 ./scripts/build-images.sh" >&2
     exit 1
   fi
 done
 
+# AntSword 是可选组件（WebShell 管理）。镜像存在就一起打包，
+# 不存在只告警不阻断——客户不用 AntSword 时不需要它。
+IMAGES=("$TOOLS_IMAGE" "$APP_IMAGE")
+if $SUDO docker image inspect "$ANTSWORD_IMAGE" >/dev/null 2>&1; then
+  IMAGES+=("$ANTSWORD_IMAGE")
+else
+  log "警告：$ANTSWORD_IMAGE 不存在，跳过（AntSword 为可选组件）"
+fi
+
 mkdir -p "$OUT_DIR"
 target="$OUT_DIR/$ARCHIVE"
 
-log "打包 $TOOLS_IMAGE + $APP_IMAGE → $target"
+log "打包 ${IMAGES[*]} → $target"
 # 用管道直接 gzip，避免落一个几 GB 的中间 tar
-docker save "$TOOLS_IMAGE" "$APP_IMAGE" | gzip -1 > "$target"
+$SUDO docker save "${IMAGES[@]}" | gzip -1 > "$target"
 
 size=$(du -h "$target" | cut -f1)
 log "完成：$target（$size）"

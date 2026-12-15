@@ -1,0 +1,5 @@
+[console_scripts]
+ida-mcp-test = ida_pro_mcp.test:main
+ida-mcp-trace-dump = ida_pro_mcp.trace_dump:main
+ida-pro-mcp = ida_pro_mcp.server:main
+idalib-mcp = ida_pro_mcp.idalib_supervisor:main

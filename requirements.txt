@@ -153,6 +153,9 @@ openai==2.53.0
 openapi-pydantic==0.5.1
 # 只保留 headless：与 opencv-python 互斥（同版本两个 wheel 装同一 cv2 包，
 # 后装者覆盖前者），容器/无桌面环境必须用 headless。项目代码不直接 import cv2。
+# 注意 rapidocr-onnxruntime 间接依赖 opencv-python（GUI 版），单独安装时
+# 会拉一整套 X11 依赖；容器里由 Dockerfile 的 pip 约束覆盖为 headless
+# （见 Dockerfile 的 constraints 文件），这里不显式钉 GUI 版。
 opencv-python-headless==5.0.0.93
 openpyxl==3.1.5
 opensandbox==0.1.15

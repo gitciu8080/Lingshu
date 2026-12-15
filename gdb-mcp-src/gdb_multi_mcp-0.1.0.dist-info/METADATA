@@ -1,0 +1,169 @@
+Metadata-Version: 2.5
+Name: gdb-multi-mcp
+Version: 0.1.0
+Summary: Multi-session, multi-architecture GDB debugging over MCP, driven exclusively via GDB/MI
+License: MIT
+License-File: LICENSE.md
+Requires-Python: >=3.10
+Requires-Dist: fastmcp>=2.10
+Description-Content-Type: text/markdown
+
+# gdb-multi-mcp
+
+Multi-session, multi-architecture GDB debugging over MCP, driven **exclusively via GDB/MI**
+(`gdb -i=mi2`). Built for AI clients (Claude Code, Codex, …) that need programmatic
+debugging: no CLI text scraping anywhere — every semantic answer comes from parsed
+MI records.
+
+## Features
+
+- **Multi-session**: explicit `session_id` everywhere; per-session `asyncio` lock
+  serializes commands; idle sessions are reaped automatically (default 300 s).
+- **Session types**: `live`, `remote` (TCP / serial / managed gdbserver),
+  `core` (post-mortem), `rr-replay` (time travel).
+- **Blocking execution semantics**: execution tools return only when the inferior
+  stops (breakpoint / signal / exit) or the timeout fires — and every one of them
+  returns a compact context (current frame + backtrace + locals).
+- **Recoverable timeouts**: after an execution timeout the session keeps running;
+  `interrupt` (SIGINT via `-exec-interrupt`) stops it and the session is fully
+  usable again.
+- **Reverse debugging**: rr two-step workflow (`rr_record` → `start_replay_session`)
+  with `reverse_continue/step/next/finish`; without rr, live sessions fall back to
+  GDB's built-in `record full`.
+- **Multi-arch**: `gdb_path` (e.g. `gdb-multiarch`, `arm-none-eabi-gdb`) and
+  `architecture` parameters on session creation.
+- **Safety tiers**: raw commands / memory writes / inferior calls are only
+  registered with `--unsafe` (or `GDB_MCP_UNSAFE=1`).
+
+## Install & run
+
+Requires Python ≥ 3.10 and a `gdb` executable on PATH.
+
+```bash
+# run directly with uvx
+uvx --from git+https://github.com/Mistyovo/gdb-multi-mcp gdb-multi-mcp
+
+# or from a checkout
+uv run gdb-multi-mcp --help
+```
+
+Claude Code / MCP client config (stdio):
+
+```json
+{
+  "mcpServers": {
+    "gdb-multi-mcp": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/Mistyovo/gdb-multi-mcp", "gdb-multi-mcp"]
+    }
+  }
+}
+```
+
+### CLI flags / environment
+
+Every flag has a `GDB_MCP_*` env counterpart (env first, flag wins):
+
+| Flag                         | Env                                      | Default          | Meaning                                 |
+| ---------------------------- | ---------------------------------------- | ---------------- | --------------------------------------- |
+| `--transport stdio\|http`    | `GDB_MCP_TRANSPORT`                      | `stdio`          | `http` = Streamable HTTP (no SSE)       |
+| `--host` / `--port`          | `GDB_MCP_HOST` / `GDB_MCP_PORT`          | `127.0.0.1:8000` | HTTP bind address                       |
+| `--unsafe`                   | `GDB_MCP_UNSAFE=1`                       | off              | register escape-hatch tools             |
+| `--idle-timeout`             | `GDB_MCP_IDLE_TIMEOUT`                   | 300              | seconds before idle sessions are reaped |
+| `--exec-timeout`             | `GDB_MCP_EXEC_TIMEOUT`                   | 60               | default stop-wait for execution tools   |
+| `--gdb-path`                 | `GDB_MCP_GDB_PATH`                       | `gdb`            | default gdb executable                  |
+| `--log-level` / `--log-file` | `GDB_MCP_LOG_LEVEL` / `GDB_MCP_LOG_FILE` | `INFO` / stderr  | structured JSON-line logging            |
+
+> **HTTP transport has no built-in authentication.** It binds to `127.0.0.1` by
+> default; only expose it behind an authenticating reverse proxy. See
+> [SECURITY.md](SECURITY.md).
+
+## Tool reference (34)
+
+Lifecycle: `create_session`, `attach`, `load_core`, `connect_target`, `close_session`, `list_sessions`
+Breakpoints: `set_breakpoint`, `delete_breakpoint`
+Execution: `run`, `continue`, `step`, `next`, `finish`, `interrupt`
+Reverse: `reverse_continue`, `reverse_step`, `reverse_next`, `reverse_finish`
+Inspection: `context`, `backtrace`, `eval_expression`, `registers`, `read_memory`, `disassemble`, `threads`
+rr: `rr_record`, `start_replay_session`
+Meta: `capabilities`, `server_health`, `session_diagnostics`
+Unsafe (`--unsafe` only): `exec_raw_command`, `batch_commands`, `write_memory`, `inferior_call`
+
+All tools return `{ok: true, ...}` or `{ok: false, error: {code, message, detail?}}`
+— clients should branch on `ok`, never on free text.
+
+## LLM Usage Guide
+
+### Typical Workflows
+
+**1. Local Debugging (live)**
+
+```
+create_session(program="/path/to/prog", args=["--flag"])
+set_breakpoint(session_id, location="main" | "foo.c:42" | "*0x401234")
+run(session_id)                       # blocks until breakpoint/exit/timeout, returns frame+bt+locals
+context(session_id)                   # one-click snapshot anytime
+eval_expression(session_id, expression="p->field + 1")
+step / next / finish / continue       # all return the same compact context
+close_session(session_id)
+```
+
+**2. Remote / Embedded (remote)**
+
+```
+connect_target(target="192.168.1.10:2331", program="./firmware.elf",
+               gdb_path="arm-none-eabi-gdb", architecture="arm")
+# or let the server manage and launch gdbserver:
+connect_target(target="127.0.0.1:2345", program="/path/prog",
+               managed_gdbserver={"path": "gdbserver", "program": "/path/prog", "port": 2345})
+set_breakpoint(...) ; continue(session_id)   # no `run` for remote!
+```
+
+**3. Core Dump Post-mortem (core)**
+
+```
+load_core(executable="/path/prog", core="/path/core")
+backtrace / registers / read_memory / disassemble   # read-only; execution tools will be rejected
+```
+
+**4. rr Time Travel (rr-replay)**
+
+```
+rr_record(program="/path/prog")                  # -> trace_dir
+start_replay_session(trace_dir=..., program="/path/prog")
+continue / reverse_continue / reverse_step / reverse_next / reverse_finish
+```
+
+### Common Pitfalls
+
+- **Remote targets disable `run`**: The program is already loaded on the remote side;
+  use `continue` to start. Calling `run` on a remote session returns an
+  `INVALID_STATE` error.
+- **Execution timeout ≠ runaway**: Timeout returns `EXEC_TIMEOUT`, the inferior is
+  still running; call `interrupt` to stop it and the session becomes usable again.
+- **Core sessions are read-only**: Any execution tools will be rejected; only
+  inspection is allowed.
+- **rr replay starts from the end of the trace**: To start from the beginning, first
+  `reverse_continue` to the start or set a breakpoint on a symbol then `continue`;
+  `run` is also unavailable in replay sessions.
+- **Fallback without rr**: Calling reverse_* in a live session automatically attempts
+  `record full`; if the target doesn't support it (e.g., native Windows), it returns
+  `INVALID_STATE` with a clear explanation.
+- **Breakpoint location syntax**: Function name, `file:line`, `*0x<address>`; use
+  `condition="i == 3"` for conditional breakpoints.
+- **Ask `capabilities` first**: It tells you whether unsafe mode is on, whether
+  rr/gdbserver is available, the full tool list, and default timeouts.
+
+## Development
+
+```bash
+uv sync
+uv run pytest          # 43+ tests; rr/gdbserver/core cases skip on unsupported hosts
+```
+
+Tests compile the bundled `-g -O0` sample programs (`tests/samples/`) with the
+system gcc and drive real gdb processes end-to-end over an in-process MCP client.
+
+Structured JSON logs: every tool call is logged with tool name, session id,
+duration and outcome (stderr or `--log-file`; never stdout, so stdio transport
+is never corrupted).

@@ -1,0 +1,9 @@
+# pip 约束文件（容器构建专用）
+# ============================================================
+# 用法：pip install -r requirements.txt -c docker/constraints.txt
+#
+# 解决什么问题：rapidocr-onnxruntime 间接依赖 opencv-python（GUI 版），
+# 与项目显式声明的 opencv-python-headless 装的是同一个 cv2 包。
+# 两者共存时后装者覆盖前者，且 GUI 版在无 X11 的容器里导入会失败。
+# 这里用约束强制依赖解析时选择 headless 版本。
+opencv-python-headless==5.0.0.93

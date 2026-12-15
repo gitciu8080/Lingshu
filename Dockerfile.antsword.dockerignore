@@ -1,0 +1,6 @@
+# AntSword 镜像专用 ignore（BuildKit 会优先读取 <Dockerfile>.dockerignore）
+# 与全局 .dockerignore 相反：这里只需要 Tools/AntSword-*，其余全部排除，
+# 避免把几 GB 的项目源码塞进构建上下文。
+*
+!Tools/AntSword-Loader-v4.0.3-linux-x64
+!Tools/antSword-2.1.16

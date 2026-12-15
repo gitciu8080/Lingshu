@@ -13,7 +13,10 @@
 #   docker build -f Dockerfile.tools -t lingshu/tools:2.5.0 .
 #   或 scripts/build-images.sh（推荐，会自动传版本号）
 # ============================================================
-FROM kalilinux/kali-linux-headless:latest
+# Docker Hub 上 Kali 官方的唯一基础镜像是 kalilinux/kali-rolling
+# （早期文档里的 kalilinux/kali-linux-headless 已不存在，pull 会返回 not found）。
+# kali-rolling 本身是极简 rootfs（约 193MB），安全工具全部由下面 apt 安装。
+FROM kalilinux/kali-rolling:latest
 
 LABEL org.opencontainers.image.title="Lingshu Tools Layer"
 LABEL org.opencontainers.image.description="Safety tooling layer for Lingshu (nmap/msf/sqlmap/...)"
@@ -25,12 +28,35 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# ── 1. 系统运行库与构建依赖 ─────────────────────────────────
+# ── 0. 统一 apt 源 ─────────────────────────────────────────
+# kali-rolling 官方镜像内的 sources.list 会同时列多个国内镜像
+# （南大 / 东北大学 / 官方），其中 mirrors.neusoft.edu.cn 在多数网络下
+# DNS 解析失败 → apt 报 "Something wicked happened resolving" 并整体失败。
+# 这里覆盖为单一源 + 重试参数，保证构建可重复。
+# LINGSHU_APT_MIRROR 可在构建时覆盖（如客户内网有自己的 Kali 源）。
+ARG LINGSHU_APT_MIRROR=http://mirror.nju.edu.cn/kali
+RUN printf 'deb %s kali-rolling main contrib non-free non-free-firmware\n' \
+        "$LINGSHU_APT_MIRROR" > /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null \
+    && printf '%s\n' \
+        '# 实测：南大镜像对大 deb（chromium 91MB / metasploit 1GB）会静默停滞，' \
+        '# apt 停在 do_select 且 partial 目录无进度，靠外层 timeout 兜底。' \
+        '# 这里把单次 http 超时压到 25s + 只重试 2 次，让停滞尽快暴露给 timeout。' \
+        'Acquire::Retries "2";' \
+        'Acquire::http::Timeout "25";' \
+        'Acquire::http::Pipeline-Depth "0";' \
+        > /etc/apt/apt.conf.d/99lingshu-retries \
+    && apt-get update
+
+# ── 1. 系统运行库与构建依赖（必须成功）────────────────────────
 # Pango/Cairo：WeasyPrint PDF 渲染（Tools/WeasyReport.py）
 # fonts-noto-cjk：中文 PDF 兜底字体（项目另内置 MSYH）
 # build-essential + gmp/mpfr/mpc：fpylll / gmpy2 / cysignals 需要编译
 # nodejs/npm：Mermaid 渲染（Tools/WeasyReport.py 调 render.js）
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# 注意：源与重试策略已在上一层统一，这里不再重复 apt-get update。
+# 这一层包多且大（tesseract 三语言包 + fonts-noto-cjk + 编译工具链），
+# 实测在 1.4MB/s 的国内镜像下需要 6-10 分钟，超时给 1800s。
+RUN timeout 1800 apt-get install -y --no-install-recommends \
         ca-certificates curl wget git procps psmisc \
         build-essential pkg-config \
         libgmp-dev libmpfr-dev libmpc-dev libssl-dev libffi-dev \
@@ -40,51 +66,126 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         nodejs npm \
         tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-chi-tra \
         poppler-utils p7zip-full file binutils \
-    && rm -rf /var/lib/apt/lists/*
+        default-jdk-headless \
+        libpython3.13
+
+# ── 1a. IDA Python 运行时（商业 IDA 的插件依赖）────────────────
+# IDA Pro 的 IDAPython 插件硬编码加载 libpython3.13.so.1.0
+# （见 ida.reg 的 Python3TargetDLL 项）。容器主 Python 是 3.14，
+# 缺 3.13 库时 IDA 报：
+#   error preloading Python runtime .../libpython3.13.so.1.0
+#   failed to load Python runtime: skipping IDAPython plugin
+# 结果 idapro 导入成功但 open_database 失效（无法反编译）。
+# 只装运行库（不装 python3.13 解释器），给 IDA 提供 .so 即可。
+RUN ls -l /usr/lib/x86_64-linux-gnu/libpython3.13.so.1.0 2>/dev/null \
+      && echo "  [ok] libpython3.13 已就绪（IDA Python 插件可用）" \
+      || (echo "  [warn] libpython3.13 缺失，IDA 反编译将不可用"; \
+          timeout 600 apt-get install -y --no-install-recommends libpython3.13 \
+            && ls -l /usr/lib/x86_64-linux-gnu/libpython3.13.so.1.0)
+
+# ── 1b. JDK 完整性校验 ──────────────────────────────────────
+# 只装 JRE 不够：APK 反编译（apktool smali/baksmali）与 Java 源码分析
+# 需要 javac。config/tool_catalog.json 的 openjdk-jdk 项只检查 javac，
+# 缺失会显示 missing（实测首次构建就踩到：java 有、javac 没有）。
+RUN command -v javac >/dev/null 2>&1 \
+      && echo "  [ok] javac $(javac -version 2>&1)" \
+      || (echo "  [warn] 缺少 javac，尝试补装 default-jdk"; \
+          timeout 900 apt-get install -y --no-install-recommends default-jdk \
+            && javac -version 2>&1)
+
+# ── 1c. uv / uvx（GDB Multi MCP 运行器）─────────────────────
+# agent/Reserve.py:311 在解析到 uvx 时用
+#   uvx --offline --from <gdb-multi-mcp> gdb-multi-mcp --transport stdio
+# 启动 GDB MCP。没有 uv/uvx 时动态调试能力直接缺失。
+#
+# 两条安装路径：官方脚本（快，但 astral.sh 在部分网络下不可达）→
+# pip 兜底（走已配好的国内 PyPI 源）。任一成功即可。
+ARG UV_VERSION=0.12.1
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN ( curl -fsSL --max-time 120 https://astral.sh/uv/${UV_VERSION}/install.sh \
+        | env UV_INSTALL_DIR=/usr/local/bin sh ) \
+      || ( echo "  [info] 官方脚本失败，改用 pip 源安装 uv"; \
+           pip install --break-system-packages uv==${UV_VERSION} \
+             --index-url "$PIP_INDEX_URL" --timeout 120 --retries 10 ) \
+    ; command -v uv >/dev/null 2>&1 || pip install --break-system-packages uv==${UV_VERSION} --index-url "$PIP_INDEX_URL" \
+    ; uv --version \
+    && mkdir -p /root/.local/bin \
+    && ln -sf "$(command -v uv)" /root/.local/bin/uv \
+    && ln -sf /usr/local/bin/uvx /root/.local/bin/uvx 2>/dev/null \
+    && echo "  [ok] uv $(uv --version 2>&1)"
+
+# ── 1d. gdb-multi-mcp（GDB 动态调试 MCP）────────────────────
+# agent/Reserve.py:306 只在计划涉及动态调试时启用 GDB，通过
+#   gdb-multi-mcp --transport stdio
+# 启动。**必须预装**：容器运行期临时从 GitHub 拉取在国内不可用——
+# 实测 `git fetch` 报 "could not read Username for 'https://github.com'"
+# （连 gh-proxy.org 代理现在也要求认证）。
+#
+# 方案：把源码包直接打进镜像。该包只有 568K，唯一依赖 fastmcp>=2.10
+# 由应用层的 venv 提供。用 dist-info 的 entry_points 生成启动脚本，
+# 效果等价于 pip install。
+COPY gdb-mcp-src/gdb_multi_mcp/ /opt/gdb-multi-mcp/gdb_multi_mcp/
+COPY gdb-mcp-src/gdb_multi_mcp-0.1.0.dist-info/ /opt/gdb-multi-mcp/gdb_multi_mcp-0.1.0.dist-info/
+RUN mkdir -p /root/.local/bin \
+    && printf '%s\n' \
+        '#!/usr/bin/env python3' \
+        '"""gdb-multi-mcp 启动器（与 dist-info entry_points 等价）。"""' \
+        'import sys' \
+        'sys.path.insert(0, "/opt/gdb-multi-mcp")' \
+        'from gdb_multi_mcp.cli import main' \
+        'if __name__ == "__main__":' \
+        '    sys.exit(main())' \
+        > /usr/local/bin/gdb-multi-mcp \
+    && chmod +x /usr/local/bin/gdb-multi-mcp \
+    && ln -sf /usr/local/bin/gdb-multi-mcp /root/.local/bin/gdb-multi-mcp \
+    && echo "  [ok] gdb-multi-mcp 已安装（源码内置版）"
 
 # ── 2. 侦察 / Web / 凭据 ────────────────────────────────────
 # 这些是 Web 任务的主线能力；缺任何一个都会让对应 Agent 能力降级为
 # "工具缺失"（config/tool_catalog.json 会在系统工具状态页标 missing）。
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        nmap masscan dnsutils \
-        sqlmap ffuf gobuster feroxbuster dirb \
-        nikto whatweb wpscan commix \
-        hydra \
-        subfinder \
-        apktool \
-    ; rm -rf /var/lib/apt/lists/* || true
+# 每个包单独装 + 单包超时，失败只告警：
+#   - Kali 仓库偶有包名变更，不应因单包阻断整个构建；
+#   - commix 在实测中会让 apt 卡死（无 CPU、无网络、持锁不释放），
+#     已从清单移除——它是 sqlmap 的轻量替代，功能重复。
+RUN for pkg in nmap masscan dnsutils sqlmap ffuf gobuster feroxbuster dirb \
+               nikto whatweb wpscan hydra subfinder apktool; do \
+      echo ">>> 安装 $pkg"; \
+      timeout 300 apt-get install -y --no-install-recommends "$pkg" \
+        || echo "  [warn] 安装失败或超时（跳过）: $pkg"; \
+    done
 
 # ── 3. 取证 / 逆向 / 抓包 ───────────────────────────────────
 # tcpdump/tshark 需要 NET_RAW（compose 已声明 cap_add）。
 # radare2/gdb/ropper 供 Reserve；binwalk/foremost/steghide 供取证。
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        tcpdump tshark tshark-common \
-        binwalk foremost \
-        radare2 gdb ropper \
-        steghide stegseek zbar-tools \
-        strace \
-        yara \
-    ; rm -rf /var/lib/apt/lists/* || true
+RUN for pkg in tcpdump tshark binwalk foremost radare2 gdb gdbserver ropper \
+               steghide stegseek zbar-tools strace yara; do \
+      echo ">>> 安装 $pkg"; \
+      timeout 300 apt-get install -y --no-install-recommends "$pkg" \
+        || echo "  [warn] 安装失败或超时（跳过）: $pkg"; \
+    done
 
-# ── 4. 浏览器（截图证据）─────────────────────────────────────
-# Tools/WebShot.py 优先找 chromium/chromium-browser/google-chrome。
-# 容器内需要 --no-sandbox（代码已带）与足够 /dev/shm（compose 设 1gb）。
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        chromium \
-    ; rm -rf /var/lib/apt/lists/* || true
+# ── 4. 浏览器（截图证据，可选）───────────────────────────────
+# Tools/WebShot.py 优先找 chromium/chromium-browser/google-chrome；
+# 缺失时自动降级为 "curl 保存页面源码"（Tools/WebShot.py:103），不影响主链路。
+#
+# 实测：chromium 单包 91.6MB，国内镜像传输会静默停滞（apt 停在 do_select
+# 且 partial 目录无进度）。用 600s 快速放弃，避免拖动整个构建。
+# 需要完整截图能力时：构建后在网络好的环境单独安装，或直接挂载宿主浏览器。
+RUN timeout 600 apt-get install -y --no-install-recommends chromium \
+      || echo "  [warn] chromium 安装失败/超时，截图降级为 curl 保存源码"
 
-# ── 5. Metasploit（C2 通道 / msfvenom）───────────────────────
-# 体积较大（~1GB），但 C2 作战台与 msfconsole 直接依赖它。
-# 若客户明确不用 C2，可注释掉本节以减小镜像。
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        metasploit-framework \
-    ; rm -rf /var/lib/apt/lists/* || true
+# ── 5. Metasploit（C2 通道，可选）───────────────────────────
+# 约 1GB（ruby 运行时 + 模块库），同样容易在国内镜像拉取时停滞。
+# 缺失时 C2 作战台显示 available=false，其余功能正常（Tools/C2.py 已降级）。
+RUN timeout 1800 apt-get install -y --no-install-recommends metasploit-framework \
+      || echo "  [warn] metasploit 安装失败/超时，C2 通道不可用"
 
-# ── 6. 应急响应取证（可选，Kali 新版可能已移除 plaso）────────
-# 用 || true 容错：装不上只影响 Hunt/Detect 的时间线能力，不阻断构建。
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        plaso-python3 python2 \
-    ; rm -rf /var/lib/apt/lists/* || true
+# ── 6. 应急响应取证（可选，Kali 新版可能已移除）──────────────
+RUN for pkg in plaso-python3 python2; do \
+      echo ">>> 安装 $pkg"; \
+      timeout 300 apt-get install -y --no-install-recommends "$pkg" \
+        || echo "  [warn] 安装失败或超时（跳过）: $pkg"; \
+    done; rm -rf /var/lib/apt/lists/*
 
 # ── 7. 健康自检：把「装了哪些工具」固化进构建日志 ─────────────
 # 便于现场排查"某个能力为什么 missing"。

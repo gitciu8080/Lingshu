@@ -1,0 +1,2 @@
+[console_scripts]
+gdb-multi-mcp = gdb_multi_mcp.cli:main

@@ -17,6 +17,13 @@
 .pytest_cache
 .agents
 
+# ── 密钥与本地配置（绝不能进镜像）──
+# .env 含本机 JWT_SECRET / 超管口令 / 模型 API Key，
+# 打进镜像等于把生产凭据随交付包发出去。运行时由 compose 的 env_file 注入。
+.env
+.env.local
+.env.*.local
+
 # ── 运行时数据（必须由卷提供）──
 WorkDir
 data
@@ -32,9 +39,12 @@ webui/node_modules
 webui/dist
 **/node_modules
 
-# ── 随包但本镜像不需要的重型内容 ──
-# AntSword：207MB Electron + 97MB 面板源码，容器内已用
-# LINGSHU_ANTSWORD_AUTOSTART=0 关闭，装进来纯占体积。
+# ── 随包但主镜像不需要的重型内容 ──
+# AntSword 已拆成独立镜像（Dockerfile.antsword），主应用镜像不需要它。
+# 注意：Docker 的 .dockerignore 是**全局**的——它同时作用于
+# Dockerfile.antsword 的构建上下文。因此 AntSword 镜像不能用本文件作为
+# 上下文，而要用专用上下文目录（构建脚本用 `docker build -f
+# Dockerfile.antsword tools-antsword-context/` 的方式传入）。
 Tools/AntSword-Loader-v4.0.3-linux-x64
 Tools/antSword-2.1.16
 # Volatility 2 随仓库分发（56MB），容器内缺 python2 时用不上；

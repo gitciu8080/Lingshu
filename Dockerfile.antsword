@@ -1,0 +1,86 @@
+# 灵枢 · AntSword MCP 独立容器
+# ============================================================
+# AntSword 是 Electron 应用（Electron 114MB + 面板源码 97MB），并且强依赖
+# GTK/ALSA/NSS/CUPS 等一整套图形库。把它塞进主应用镜像会：
+#   - 体积 +300MB（Electron 本体）+ ~200MB（图形库依赖）
+#   - 每次启动等最长 60s 的 xvfb + Electron 初始化
+#   - 无头环境下 Electron 的稳定性需要额外验证
+#
+# 因此拆成独立容器，只通过 HTTP SSE MCP 端点（30080）与主应用通信：
+#   agent/Attack.py:144  LINGSHU_ANTSWORD_MCP_URL = http://<host>:30080/sse
+#
+# 主应用侧只需：
+#   LINGSHU_ANTSWORD_AUTOSTART=0
+#   LINGSHU_ANTSWORD_MCP_URL=http://antsword:30080/sse
+# 不可达时 Attack 只是少这组工具，其余功能不受影响
+# （agent/Attack.py:_connect_antsword_mcp 抛异常 → 调用方降级）。
+#
+# 构建：
+#   docker build -f Dockerfile.antsword -t lingshu/antsword:2.5.0 .
+# ============================================================
+FROM kalilinux/kali-rolling:latest
+
+LABEL org.opencontainers.image.title="Lingshu AntSword MCP"
+LABEL org.opencontainers.image.description="AntSword WebShell manager exposed as SSE MCP"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1
+
+# 与主镜像同样的单源策略（多源混配会在部分网络下 DNS 失败）
+ARG LINGSHU_APT_MIRROR=http://mirror.nju.edu.cn/kali
+RUN printf 'deb %s kali-rolling main contrib non-free non-free-firmware\n' \
+        "$LINGSHU_APT_MIRROR" > /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null \
+    && printf 'Acquire::Retries "2";\nAcquire::http::Timeout "25";\n' \
+        > /etc/apt/apt.conf.d/99lingshu-retries \
+    && apt-get update
+
+# ── Electron 运行时依赖（不会被 Electron 二进制打包，必须装）──
+# 清单与 scripts/install-system-environment.sh:77-78 保持一致。
+# t64 后缀是 Debian 12+/Kali 的 time_t 迁移包名，这里直接装 t64 版本。
+#
+# 实测补齐（逐个 ldd 报错驱动，缺一个就 restart 循环）：
+#   xauth      → xvfb-run 的硬依赖（`xauth command not found` 直接退出）
+#   libXtst6   → Electron 的 XTest 扩展（`libXtst.so.6: cannot open`）
+#   libx11-xcb1 libxcb-dri3-0 libxcb-present0 libxcb-sync1 libxshmfence1
+#              → 软件渲染路径（无 GPU 时的默认路径）
+RUN timeout 1800 apt-get install -y --no-install-recommends \
+        libnss3 libgtk-3-0t64 libasound2t64 libxss1 \
+        libatk-bridge2.0-0t64 libcups2t64 libgbm1 \
+        libxcomposite1 libxdamage1 libxrandr2 libxkbcommon0 \
+        libxtst6 libx11-xcb1 libxcb-dri3-0 libxcb-present0 \
+        libxcb-sync1 libxshmfence1 libdrm2 libexpat1 \
+        xvfb xauth \
+        curl tini \
+      || echo "  [warn] 部分图形库安装失败，Electron 可能无法启动"
+
+WORKDIR /app
+
+# ── 拷贝 AntSword 本体（约 304MB，占本镜像绝大部分）─────────────
+# 全局 .dockerignore 排除了这两个目录（避免进主应用镜像），但本镜像用
+# 专用 ignore 文件 `Dockerfile.antsword.dockerignore`（BuildKit 优先读取
+# <Dockerfile>.dockerignore），其中只放行 Tools/AntSword-*，其余全部排除。
+COPY Tools/AntSword-Loader-v4.0.3-linux-x64/ /app/AntSword-Loader/
+COPY Tools/antSword-2.1.16/ /app/antSword/
+
+# 归档解压会丢执行位，必须显式恢复（scripts/install.sh:165 同逻辑）
+RUN chmod +x /app/AntSword-Loader/AntSword \
+    && printf '{"workdir":"/app/antSword"}\n' \
+         > /app/AntSword-Loader/resources/.antSword.json \
+    && ls -l /app/AntSword-Loader/AntSword
+
+ENV ANTSWORD_PORT=30080
+
+EXPOSE 30080
+
+# 健康检查：探测 SSE 端口的 TCP 可达性（Electron 起来后才会监听）
+HEALTHCHECK --interval=20s --timeout=5s --start-period=90s --retries=5 \
+    CMD curl -fsS --max-time 3 "http://127.0.0.1:${ANTSWORD_PORT}/sse" -o /dev/null \
+        || exit 1
+
+# tini 作为 PID 1：xvfb-run + Electron 是多进程树，需要 init 回收僵尸；
+# 同时保证 docker stop 能把信号传给整个进程组。
+ENTRYPOINT ["/usr/bin/tini", "--"]
+
+# 无 DISPLAY 时用 xvfb-run 托管（与 integrations/antsword_service.py:73-78 一致）
+CMD ["xvfb-run", "-a", "/app/AntSword-Loader/AntSword"]
