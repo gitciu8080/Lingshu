@@ -22,7 +22,7 @@ from agentscope.tool import ToolGroup
 from Tools.CVE_Search import cve_search
 from agent.categorize import webshell_terms_present
 from Tools.OCR import create_tesseract_ocr_tool
-from Tools.SageMath import execute_sagemath        
+from Tools.SageMath import execute_sagemath, execute_sagemath_async
 from Tools.ScopeRegistry import ScopeRegistry
 from Tools.TonyDec import create_tonydec_tool
 from Tools.Vision import create_vision_analysis_tool
@@ -457,7 +457,12 @@ async def create_attack_agent(
             timeout=min(timeout, 90), role="attack",
         ))
     if categories.intersection({"crypto", "misc"}):
-        tools.append(AllowedFunctionTool(execute_sagemath, is_read_only=True))
+        # 异步包装：execute_sagemath 内是同步 subprocess.run，SageMath 大计算
+        # 可跑满 30 分钟；直接用同步函数会阻塞整个 API 事件循环（2026-12-26
+        # 复盘：sagemath 卡死 → /api/version 都超时 → 其它会话全部挂死）。
+        tools.append(AllowedFunctionTool(
+            execute_sagemath_async, name="execute_sagemath", is_read_only=True,
+        ))
     if categories.intersection({"forensics", "malware", "misc", "osint", "ai-ml"}):
         tools.append(create_tesseract_ocr_tool(task_file_root, timeout=min(timeout, 90)))
     if categories.intersection({"forensics", "malware", "misc"}):

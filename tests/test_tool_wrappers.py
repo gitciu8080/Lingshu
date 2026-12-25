@@ -181,6 +181,63 @@ class SageMathToolTest(unittest.TestCase):
         self.assertEqual(execute_sagemath("print(2^8)", timeout=30), "256")
 
 
+class SageMathAsyncToolTest(unittest.TestCase):
+    """SageMath 异步适配：同步 subprocess.run 移出事件循环。
+
+    回归（2026-12-26 实测）：AgentScope 的 FunctionTool.call 对同步函数直接
+    在事件循环线程调用；execute_sagemath 内同步 subprocess.run 跑 30 分钟
+    会把整个 FastAPI 事件循环堵死（/api/version 都超时，其它会话挂死）。
+    """
+
+    def test_async_wrapper_keeps_tool_name_and_is_coroutine(self) -> None:
+        import inspect
+
+        from Tools.SageMath import execute_sagemath_async
+        from Tools.tooling import AllowedFunctionTool
+
+        tool = AllowedFunctionTool(
+            execute_sagemath_async, name="execute_sagemath", is_read_only=True,
+        )
+        self.assertEqual(tool.name, "execute_sagemath")
+        self.assertTrue(inspect.iscoroutinefunction(tool._func))
+        props = set((tool.input_schema or {}).get("properties") or {})
+        self.assertEqual(props, {"code", "timeout"})
+        # 描述与原工具一致（模型看到的工具说明不能变）
+        self.assertIn("SageMath", tool.description)
+
+    def test_async_wrapper_does_not_block_event_loop(self) -> None:
+        import asyncio
+        import time
+
+        from Tools.SageMath import execute_sagemath_async
+        import Tools.SageMath as sage_mod
+
+        def fake_run(*_a, **_kw):
+            time.sleep(0.3)
+            return subprocess.CompletedProcess(["/opt/sage"], 0, stdout="42\n", stderr="")
+
+        async def scenario() -> int:
+            ticks = 0
+
+            async def ticker() -> None:
+                nonlocal ticks
+                for _ in range(5):
+                    await asyncio.sleep(0.05)
+                    ticks += 1
+
+            tick_task = asyncio.create_task(ticker())
+            with patch.object(sage_mod, "_resolve_sage_command",
+                              return_value=(["/opt/sage"], "direct:/opt/sage")), \
+                 patch.object(sage_mod.subprocess, "run", side_effect=fake_run):
+                result = await execute_sagemath_async("print(42)")
+            await tick_task
+            self.assertEqual(result, "42")
+            return ticks
+
+        ticks = asyncio.run(scenario())
+        self.assertGreaterEqual(ticks, 3, f"事件循环被阻塞：ticks={ticks}")
+
+
 # ── 来源: test_tonydec.py — TonyEnc 识别、解码与任务目录边界测试。 ──
 
 def _encode_fixture(plaintext: bytes) -> bytes:

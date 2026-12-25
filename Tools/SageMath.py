@@ -2,6 +2,7 @@
 """SageMath 跨环境执行工具 - 用于密码学、数论、符号计算等 CTF 场景"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
@@ -171,3 +172,31 @@ def execute_sagemath(code: str, timeout: int | None = None) -> str:
             Path(tmp_path).unlink(missing_ok=True)
         if runtime_dir is not None:
             runtime_dir.cleanup()
+
+
+async def execute_sagemath_async(code: str, timeout: int | None = None) -> str:
+    """在独立 Sage conda 环境中执行 SageMath 代码。
+
+    适用场景：
+    - RSA/ECC/离散对数等密码学计算
+    - 大数运算、模逆、中国剩余定理
+    - 符号方程求解、多项式因式分解
+    - 矩阵运算、线性代数
+    - 数论函数（欧拉函数、原根、二次剩余等）
+
+    Args:
+        code: 合法的 SageMath/Python 代码。必须用 print() 输出结果。
+              每次调用都是全新会话，变量不持久化。
+        timeout: 超时秒数，默认使用环境变量 LINGSHU_SAGE_TIMEOUT
+
+    Returns:
+        str: 执行结果（stdout）或错误信息（stderr）
+    """
+    # 与 execute_sagemath 同参数/同返回；经 asyncio.to_thread 在线程池运行。
+    # ⚠ 为什么必须异步（2026-12-26 实测，会话 5f054eb4 复盘）：
+    # AgentScope 的 FunctionTool.call 对同步函数**直接在事件循环线程调用**。
+    # execute_sagemath 内是同步 subprocess.run(timeout=...)，密码学题的大计算
+    # 可以跑满 timeout（LLM 会传 600~1800 秒）——期间整个 FastAPI 事件循环
+    # 被堵死：/api/version、登录、会话查询全部超时，其它会话连带挂死。
+    # 实测根因栈（py-spy）：MainThread → subprocess.Popen._communicate → execute_sagemath
+    return await asyncio.to_thread(execute_sagemath, code, timeout)

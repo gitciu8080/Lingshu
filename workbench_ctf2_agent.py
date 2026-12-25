@@ -393,6 +393,23 @@ class LingshuClient:
             )
             response.raise_for_status()
 
+    async def cancel(self, session_id: str) -> None:
+        """取消灵枢会话（任务与子进程组都停）。
+
+        超时放弃时必须调用：否则会话还在后台继续跑（等下一题启动时就
+        两个会话并行，可能同时占环境/资源；实测 2026-12-26 wireshark
+        超时后仍在跑，与 EasySQL 并行）。
+        """
+        async with lingshu_async_client(timeout=60.0) as client:
+            response = await client.post(
+                f"{self.api_url}/api/session/{session_id}/cancel",
+                headers={"Authorization": f"Bearer {self.token}"},
+                json={},
+            )
+            # 已终结的会话 cancel 会返回 200（"任务已经结束"）；404 等忽略
+            if response.status_code not in (200, 404):
+                response.raise_for_status()
+
     async def stream(self, session_id: str, timeout: int) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         headers = {"Authorization": f"Bearer {self.token}", "Accept": "text/event-stream"}
         deadline = asyncio.get_running_loop().time() + timeout
@@ -717,6 +734,16 @@ async def run_lingshu(
         flag = flag or extract_flag((detail.get("target_info") or {}).get("flag"))
         mission = detail.get("mission_state") or {}
         flag = flag or extract_flag(json.dumps(mission.get("facts") or [], ensure_ascii=False))
+        # 放弃时清理仍在运行的会话：流超时只结束了观察，灵枢那边的 Agent
+        # 还在后台继续干活（会与下一题并行、占环境）。实测 2026-12-26：
+        # wireshark 会话超时后仍在跑，与 EasySQL 会话并行。
+        phase = str(mission.get("phase") or detail.get("phase") or "")
+        if phase not in {"completed", "failed", "cancelled", "aborted"}:
+            say(f"[lingshu] 会话 {session_id} 仍在运行（phase={phase or '?'}），取消以免后台泄漏")
+            try:
+                await lingshu.cancel(session_id)
+            except Exception as exc:  # noqa: BLE001 — 取消失败不阻断流程
+                say(f"[lingshu] 取消会话失败（忽略）：{exc}")
     return flag, session_id
 
 

@@ -353,6 +353,59 @@ class StreamWatchdogTest(unittest.TestCase):
         self.assertEqual(session_id, "sess-hung")
         self.assertLess(elapsed, 10)   # 看门狗秒级收流，而非 30 分钟读超时
 
+
+class OrphanSessionCancelTest(unittest.TestCase):
+    """流超时放弃时必须取消仍在运行的灵枢会话（2026-12-26 实测）。
+
+    事故：wireshark 会话超时后 workbench 直接判「未提取到 Flag」并进入下一题，
+    但灵枢会话仍在后台跑（wireshark 与 EasySQL 并行），sagemath 又把 API 堵死。
+    """
+
+    def _run(self, detail_phase: str):
+        from types import SimpleNamespace
+
+        class FakeLingshu:
+            def __init__(self) -> None:
+                self.cancelled: list[str] = []
+
+            async def enabled_providers(self):
+                return ["zhipu"]
+
+            async def start_session(self, **kwargs):
+                return "sess-orphan"
+
+            async def stream(self, session_id: str, timeout: int):
+                yield "phase_change", {"phase": "analysis"}
+                return
+
+            async def detail(self, session_id: str):
+                return {"mission_state": {"phase": detail_phase}}
+
+            async def send(self, session_id: str, text: str) -> None:
+                return None
+
+            async def cancel(self, session_id: str) -> None:
+                self.cancelled.append(session_id)
+
+        fake = FakeLingshu()
+        args = SimpleNamespace(provider="zhipu", model="x", timeout=1)
+        flag, session_id = asyncio.run(run_lingshu(
+            fake, args, title="t", description="d", access_url="",
+            attachments=[], mode="fast", watchdog_interval=0.2))
+        return fake, flag, session_id
+
+    def test_cancel_called_when_session_still_running(self) -> None:
+        fake, flag, session_id = self._run("analysis")
+        self.assertIsNone(flag)
+        self.assertEqual(session_id, "sess-orphan")
+        self.assertEqual(fake.cancelled, ["sess-orphan"])
+
+    def test_no_cancel_when_session_terminal(self) -> None:
+        fake, flag, _ = self._run("failed")
+        self.assertIsNone(flag)
+        self.assertEqual(fake.cancelled, [])
+
+
 class QueueAddContainerFlagTest(unittest.TestCase):
     """附件题标记必须随队列条目存活到执行时（曾丢失导致误调环境接口 NOT_FOUND）。"""
 
