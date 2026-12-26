@@ -328,13 +328,28 @@ def broadcast(event: dict[str, Any]) -> None:
             pass
 
 
+def _solve_timeout() -> int:
+    """单题求解时限（秒）；未设或 0 = 不限（用 7 天充当无限）。
+
+    2026-12-26：「题目不限时间」——此前 args_like 固定 timeout=1800（30 分钟），
+    大计算题（SageMath 数论/ECC）会在中途被判超时并取消会话。
+    需要限制时设环境变量 CTF2_SOLVE_TIMEOUT=<秒数>。
+    """
+    raw = os.environ.get("CTF2_SOLVE_TIMEOUT", "").strip()
+    try:
+        value = int(raw) if raw else 0
+    except ValueError:
+        value = 0
+    return value if value > 0 else 7 * 86400
+
+
 def args_like(cfg: Config, challenge_id: str, *, no_submit: bool = False):
     """构造 solve_challenge 所需的 args 命名空间。"""
     from types import SimpleNamespace
 
     return SimpleNamespace(
         provider=cfg.provider, model=cfg.model,
-        model_name=getattr(cfg, "model_name", ""), timeout=1800,
+        model_name=getattr(cfg, "model_name", ""), timeout=_solve_timeout(),
         environment_polls=24, environment_poll_interval=5,
         practice_id="", source="all", no_submit=no_submit,
         keep_env=False, challenge_id=challenge_id,
