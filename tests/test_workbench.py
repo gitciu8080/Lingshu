@@ -14,6 +14,7 @@ from workbench_ctf2_agent import (
     _submit_with_retry,
     build_goal,
     extract_flag,
+    flag_variants,
     pick_next,
     prepare_environment,
     run_lingshu,
@@ -201,6 +202,31 @@ class Ctf2WorkbenchTest(unittest.TestCase):
     def test_flag_extraction_requires_single_brace_pair(self) -> None:
         self.assertEqual(_extract_flag("答案是 CTF2{safe_value}"), "CTF2{safe_value}")
         self.assertIsNone(_extract_flag("没有 Flag"))
+
+
+class FlagVariantRetryTest(unittest.TestCase):
+    """提交被拒时换 flag 前缀再试（用户 2026-12-27：可换 DASCTF{}）。
+
+    实测被拒：金三胖 flag{hello_hongke}、reverse1 flag{hello_w0rld}。
+    """
+
+    def test_variants_try_dasctf_first(self) -> None:
+        self.assertEqual(
+            flag_variants("flag{hello_hongke}"),
+            ["DASCTF{hello_hongke}", "CTF2{hello_hongke}", "FLAG{hello_hongke}"],
+        )
+
+    def test_variants_exclude_original(self) -> None:
+        self.assertNotIn("flag{x}", flag_variants("flag{x}"))
+
+    def test_variants_from_dasctf(self) -> None:
+        self.assertEqual(
+            flag_variants("DASCTF{abc}"),
+            ["CTF2{abc}", "flag{abc}", "FLAG{abc}"],
+        )
+
+    def test_non_flag_returns_empty(self) -> None:
+        self.assertEqual(flag_variants("no-brace"), [])
 
 
 # ── 来源: test_workbench_ctf2_agent.py — CTF2 Agent 工作台的纯本地协议测试（不访问网络）。 ──

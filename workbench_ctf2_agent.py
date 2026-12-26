@@ -441,6 +441,31 @@ def extract_flag(value: Any) -> str | None:
     return match.group(0) if match else None
 
 
+# 被拒时尝试替换的 flag 前缀（按优先级排序）
+_FLAG_PREFIX_CANDIDATES = ("DASCTF", "CTF2", "flag", "FLAG")
+
+
+def flag_variants(flag: str) -> list[str]:
+    """生成 flag 前缀变体：提交被拒收时依次换前缀再试。
+
+    2026-12-27 用户提示：「拿到 flag 如果拒收的话可以换成 DASCTF{} 试试」。
+    实测被拒的例子：金三胖拿到 flag{hello_hongke}、reverse1 拿到
+    flag{hello_w0rld}（应为正确内容但前缀/大小写不符平台答案格式）。
+    这里对 ``前缀{内容}`` 取出内容，按 DASCTF → CTF2 → flag → FLAG
+    依次生成与原 flag 不同的候选；非 ``前缀{...}`` 形式返回空列表。
+    """
+    text = str(flag or "").strip()
+    match = re.match(r"^[A-Za-z0-9_]+\{(.*)\}$", text, re.DOTALL)
+    if not match:
+        return []
+    body = match.group(1)
+    return [
+        f"{prefix}{{{body}}}"
+        for prefix in _FLAG_PREFIX_CANDIDATES
+        if f"{prefix}{{{body}}}" != text
+    ]
+
+
 def challenge_files(challenge: dict[str, Any]) -> list[dict[str, Any]]:
     files: dict[str, dict[str, Any]] = {}
     for key in ("files", "attachments", "attachment_files"):
@@ -825,10 +850,8 @@ async def solve_challenge(
         if args.no_submit:
             say(f"--no-submit 生效，不提交。Flag: {flag}")
             return result
-        if source_type == "competition":
-            data = await _submit_with_retry(say, lambda: ctf2.submit_competition_flag(
-                client, token, competition_id, stage_id, challenge_id, flag))
-        else:
+        practice_id = ""
+        if source_type != "competition":
             practice_id = str(item.get("practice_id") or args.practice_id or "")
             if not practice_id:
                 # 条目缺场地归属时兜底定位（进程内缓存/全量索引），避免提交 500 且环境泄漏
@@ -836,9 +859,31 @@ async def solve_challenge(
                     await locate_practice_id(ctf2, client, token, challenge_id) or "")
             if not practice_id:
                 raise RuntimeError("缺少 practice_id，无法提交；请从题目列表/队列重新发起")
-            data = await _submit_with_retry(say, lambda: ctf2.submit_flag(
-                client, token, practice_id, challenge_id, flag))
+
+        async def _submit_value(value: str) -> dict[str, Any]:
+            if source_type == "competition":
+                return await _submit_with_retry(say, lambda: ctf2.submit_competition_flag(
+                    client, token, competition_id, stage_id, challenge_id, value))
+            return await _submit_with_retry(say, lambda: ctf2.submit_flag(
+                client, token, practice_id, challenge_id, value))
+
+        data = await _submit_value(flag)
         accepted = bool(data.get("accepted"))
+        # 被拒时换前缀再试（用户 2026-12-27 提示：拿到 flag 拒收可换 DASCTF{}）
+        if not accepted:
+            for variant in flag_variants(flag):
+                say(f"Flag 被拒（{flag}），尝试换前缀：{variant}", type="log")
+                try:
+                    vdata = await _submit_value(variant)
+                except CTF2Error as exc:
+                    say(f"变体提交失败（忽略）：{variant} → {exc}", type="log")
+                    continue
+                if bool(vdata.get("accepted")):
+                    data = vdata
+                    accepted = True
+                    flag = variant
+                    result["flag"] = variant
+                    break
         result["submitted"] = True
         result["accepted"] = accepted
         result["attempt"] = data.get("attempt")
