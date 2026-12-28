@@ -59,6 +59,7 @@ WORKDIR.mkdir(parents=True, exist_ok=True)
 
 FLAG_PATTERN = re.compile(r"(?:[A-Za-z][A-Za-z0-9_-]{0,31})\{[^{}\r\n]{1,4096}\}")
 PLAN_STATUSES = ("pending", "in_progress", "completed", "failed", "skipped")
+_TERMINAL_PHASES = frozenset({"completed", "failed", "aborted", "cancelled"})
 
 
 def out(*args: Any) -> None:
@@ -126,7 +127,8 @@ class CTF2Client:
             wait = max(1, min(60, int(response.headers.get("Retry-After", "2") or "2")))
             out(f"[ctf2] 限流，等待 {wait}s 重试")
             await asyncio.sleep(wait)
-            return await self.request(client, method, path, token, payload, retries - 1)
+            return await self.request(
+                client, method, path, token, payload, retries=retries - 1)
         if response.status_code in {401, 403}:
             raise PermissionError(
                 f"CTF2 认证/授权失败 HTTP {response.status_code}：检查 CTF2_API_TOKEN 是否为 Agent 凭据")
@@ -417,6 +419,9 @@ class LingshuClient:
             async with client.stream(
                 "GET", f"{self.api_url}/api/session/{session_id}/stream", headers=headers,
             ) as response:
+                if response.status_code == 404:
+                    # 会话已不存在/已清理：流按正常结束处理，不抛异常
+                    return
                 response.raise_for_status()
                 async for line in response.aiter_lines():
                     if asyncio.get_running_loop().time() >= deadline:
@@ -739,9 +744,14 @@ async def run_lingshu(
                 detail = await lingshu.detail(session_id)
             except Exception:  # noqa: BLE001 — 详情拉取失败继续等待
                 continue
-            phase = str((detail.get("mission_state") or {}).get("phase")
-                        or detail.get("phase") or "")
-            if phase in {"completed", "failed", "aborted", "cancelled"}:
+            # Mission JSON 的 phase 在异常收尾时可能停在中间态（实测 2026-12-27：
+            # mission.phase=analysis 而会话已 failed），两处任一终态即结束等待
+            phases = {
+                str((detail.get("mission_state") or {}).get("phase") or ""),
+                str(detail.get("phase") or ""),
+                str(detail.get("status") or ""),
+            }
+            if phases & _TERMINAL_PHASES:
                 return
 
     consumer = asyncio.ensure_future(_consume())
@@ -762,8 +772,13 @@ async def run_lingshu(
         # 放弃时清理仍在运行的会话：流超时只结束了观察，灵枢那边的 Agent
         # 还在后台继续干活（会与下一题并行、占环境）。实测 2026-12-26：
         # wireshark 会话超时后仍在跑，与 EasySQL 会话并行。
-        phase = str(mission.get("phase") or detail.get("phase") or "")
-        if phase not in {"completed", "failed", "cancelled", "aborted"}:
+        phases = {
+            str(mission.get("phase") or ""),
+            str(detail.get("phase") or ""),
+            str(detail.get("status") or ""),
+        }
+        if not (phases & _TERMINAL_PHASES):
+            phase = str(mission.get("phase") or detail.get("phase") or "")
             say(f"[lingshu] 会话 {session_id} 仍在运行（phase={phase or '?'}），取消以免后台泄漏")
             try:
                 await lingshu.cancel(session_id)

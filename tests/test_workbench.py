@@ -432,6 +432,83 @@ class OrphanSessionCancelTest(unittest.TestCase):
         self.assertEqual(fake.cancelled, [])
 
 
+class WatchdogSessionPhaseTest(unittest.TestCase):
+    """mission_state.phase 停在中间态、会话 phase/status 已终态时看门狗必须收流。
+
+    实测 2026-12-27：任务异常失败后 Mission JSON 仍为 phase=analysis，而会话
+    phase/status=failed；看门狗优先取 mission_state.phase 导致永久轮询、
+    Easy runner 整夜卡住。
+    """
+
+    def test_watchdog_uses_session_phase_when_mission_stale(self) -> None:
+        import time
+        from types import SimpleNamespace
+
+        class FakeLingshu:
+            async def enabled_providers(self) -> list[str]:
+                return ["zhipu"]
+
+            async def start_session(self, **kwargs) -> str:  # noqa: ANN003
+                return "sess-stale"
+
+            async def stream(self, session_id: str, timeout: int):
+                yield "phase_change", {"phase": "analysis"}
+                await asyncio.sleep(600)   # 悬挂流
+
+            async def detail(self, session_id: str) -> dict:
+                return {"mission_state": {"phase": "analysis"},
+                        "phase": "failed", "status": "failed"}
+
+            async def cancel(self, session_id: str) -> None:
+                return None
+
+        args = SimpleNamespace(provider="zhipu", model="x", timeout=30)
+        started = time.monotonic()
+        flag, _ = asyncio.run(run_lingshu(
+            FakeLingshu(), args, title="t", description="d", access_url="",
+            attachments=[], mode="fast", watchdog_interval=0.2))
+        self.assertIsNone(flag)
+        self.assertLess(time.monotonic() - started, 10)
+        # 终态会话不应再被 cancel
+        fake = FakeLingshu()
+        cancelled: list[str] = []
+
+        async def _cancel(session_id: str) -> None:
+            cancelled.append(session_id)
+        fake.cancel = _cancel  # type: ignore[method-assign]
+        asyncio.run(run_lingshu(
+            fake, SimpleNamespace(provider="zhipu", model="x", timeout=1),
+            title="t", description="d", access_url="", attachments=[],
+            mode="fast", watchdog_interval=0.2))
+        self.assertEqual(cancelled, [])
+
+
+class ClientRetryKeywordTest(unittest.TestCase):
+    """429 重试调用曾把 retries 当第 7 个位置参数传入而出 TypeError。"""
+
+    def test_429_retry_does_not_type_error(self) -> None:
+        from workbench_ctf2_agent import CTF2Client
+
+        calls = {"n": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:  # noqa: ANN001
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "1"},
+                                      json={"error": {"code": "rate_limited"}})
+            return httpx.Response(200, json={"success": True, "data": {"ok": 1}})
+
+        async def call() -> dict:
+            client = CTF2Client("tok", base="http://ctf2.test")
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                return await client.request(http, "GET", "/x", "tok")
+
+        with mock.patch("workbench_ctf2_agent.asyncio.sleep", new=_noop_sleep):
+            body = asyncio.run(call())
+        self.assertEqual(body["data"], {"ok": 1})
+        self.assertEqual(calls["n"], 2)
+
+
 class QueueAddContainerFlagTest(unittest.TestCase):
     """附件题标记必须随队列条目存活到执行时（曾丢失导致误调环境接口 NOT_FOUND）。"""
 
